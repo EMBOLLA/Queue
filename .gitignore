@@ -1,0 +1,24 @@
+# Artefacts de build
+build/
+*.o
+*.d
+*.a
+*.exe
+*.dll
+
+# Logs d'exécution
+logs/
+*.log
+
+# Outils / éditeurs
+compile_flags.txt
+compile_commands.json
+.cache/
+.vscode/
+.idea/
+*.swp
+.DS_Store
+
+# Valgrind / sanitizers
+vgcore.*
+helgrind.out*
