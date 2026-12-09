@@ -57,7 +57,8 @@ mélangent jamais.
 | `make core` | uniquement la lib core (sans GTK) |
 | `make test` | compile et lance toutes les suites, puis affiche le bilan |
 | `make run ARGS="..."` | lance l'interface GTK |
-| `make headless ARGS="..."` | lance la simulation console |
+| `make cli` | `printq-cli` : mode headless seul, compilé **sans GTK** |
+| `make headless ARGS="..."` | lance la simulation console (via `printq-cli`, GTK inutile) |
 | `make release` | build `-O2 -DNDEBUG` dans `build/<plateforme>/release/` |
 | `make check-gtk` | diagnostique l'installation de GTK4 (paquet manquant, versions incompatibles) |
 | `make tsan` / `make asan` | tests sous sanitizers (Linux/WSL) |

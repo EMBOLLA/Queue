@@ -10,7 +10,9 @@
  */
 #include <stdio.h>
 
+#ifndef PQ_NO_GUI
 #include "gui/app.h"
+#endif
 #include "headless.h"
 #include "util/common.h"
 #include "util/config.h"
@@ -34,6 +36,10 @@ int main(int argc, char **argv)
         printf("printq %s\n", PQ_VERSION);
         return 0;
     }
+#ifdef PQ_NO_GUI
+    /* Binaire printq-cli (make cli) : compilé sans GTK, le mode headless est le seul possible. */
+    cfg.headless = true;
+#endif
     if (config_validate(&cfg) != PQ_OK) {
         return 2;
     }
@@ -48,7 +54,11 @@ int main(int argc, char **argv)
     LOG_INFO("printq %s démarre (mode %s)", PQ_VERSION, cfg.headless ? "headless" : "GUI");
     config_log(&cfg);
 
+#ifdef PQ_NO_GUI
+    pq_status_t status = headless_run(&cfg);
+#else
     pq_status_t status = cfg.headless ? headless_run(&cfg) : gui_app_run(&cfg);
+#endif
 
     if (status == PQ_ERR_NOT_IMPLEMENTED) {
         LOG_WARN("mode %s pas encore implémenté (stub) : la chaîne de build fonctionne, "

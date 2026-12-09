@@ -12,7 +12,7 @@ flowchart TB
     P1 --> P2["Phase 2 : file d'attente<br/>FAIT"]:::done
     P2 --> P3["Phase 3 : stats, imprimantes, clients<br/>FAIT"]:::done
     P3 --> P4["Phase 4 : serveur<br/>FAIT"]:::done
-    P4 --> P5["Phase 5 : mode headless"]
+    P4 --> P5["Phase 5 : mode headless<br/>FAIT"]:::done
     P4 --> P7["Phase 7 : interface GTK"]
     P5 --> P6["Phase 6 : validation Linux / WSL<br/>TSan, ASan, Helgrind"]
     P6 --> P8["Phase 8 : préparation de l'exposé"]
@@ -31,7 +31,7 @@ flowchart TB
 | 2 | `core/job_queue.c` | `test_job_queue` et `test_stress` passent | fait (Windows + Linux, TSan et ASan propres) |
 | 3 | `core/stats.c`, `core/printer.c`, `core/client.c` | `test_workers` passe, sans warning | fait (Windows + Linux, TSan et ASan propres) |
 | 4 | `core/server.c` | `test_server` passe, `make test` entièrement vert | fait (6/6 suites, Windows + Linux, TSan et ASan propres) |
-| 5 | `headless.c` | `make headless` déroule une simulation complète, Ctrl+C propre | à faire |
+| 5 | `headless.c` | `make headless` déroule une simulation complète, Ctrl+C propre | fait (Windows + Linux, `printq-cli` sous TSan et ASan propre) |
 | 6 | Validation sous Linux / WSL | `make tsan`, `make asan`, `make helgrind` sans rapport | à faire |
 | 7 | `gui/*` | `make run` : soumettre, annuler, mettre en pause, fermer sans gel | à faire |
 | 8 | Slides, scénarios de démo, répétition | démo chronométrée, plan B headless prêt | à faire |
@@ -148,17 +148,36 @@ Choix d'implémentation à connaître pour l'oral :
 
 Fichier : [src/headless.c](../src/headless.c)
 
-- [ ] Handler SIGINT qui ne pose qu'un `volatile sig_atomic_t`
-- [ ] Ligne de progression toutes les secondes
-- [ ] Rapport final des statistiques
+- [x] Handler SIGINT qui ne pose qu'un `volatile sig_atomic_t`
+- [x] Ligne de progression toutes les secondes
+- [x] Rapport final des statistiques
+- [x] Cible `make cli` : binaire `printq-cli` **sans GTK** (headless seul), utilisé par
+      `make headless`. Plan B sur une machine sans GTK, et application complète sous TSan/ASan
 
-**Sortie** : les trois commandes suivantes se terminent proprement.
+**Sortie** : les trois commandes suivantes se terminent proprement (ajouter
+`--log-level warn` pour ne garder que la progression).
 
 ```sh
 make headless
 make headless ARGS="-p 1 -c 8 --capacity 2"          # backpressure visible
 make headless ARGS="-j 0 --duration 10 --shutdown abort"
 ```
+
+Validé : les trois scénarios sous Windows et Linux. En ABORT le compte est exact
+(soumis = terminés + annulés en file + interrompus en impression). Sous Linux, un Ctrl+C
+arrête proprement (code 0, rapport affiché) et un second Ctrl+C force l'arrêt (code 130).
+`printq-cli` tourne sous TSan et ASan sans rapport, en ABORT comme en DRAIN. Le Ctrl+C n'a
+pas été testé sous Windows (impossible de l'envoyer depuis l'outillage) : à vérifier à la main.
+
+Choix d'implémentation à connaître pour l'oral :
+
+- le gestionnaire de signal ne fait qu'une affectation : printf, malloc, les mutex et les
+  logs y sont interdits (non async-signal-safe), la boucle principale fait le vrai travail ;
+- `sigaction` sous POSIX, `signal()` sous MinGW (qui n'a pas `sigaction`) ;
+- `SA_RESETHAND` : un second Ctrl+C reprend le comportement par défaut, ce qui donne un
+  arrêt forcé si le vidage (DRAIN) est trop long. Sous Windows, `signal()` se comporte
+  déjà ainsi ;
+- progression et rapport sur stdout, logs sur stderr : on peut filtrer l'un ou l'autre.
 
 ## Phase 6 : validation Linux / WSL
 

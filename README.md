@@ -40,7 +40,7 @@ flowchart LR
 make            # build debug : lib core + application
 make test       # compile et lance toutes les suites de tests
 make run        # interface GTK
-make headless   # simulation console      ex: make headless ARGS="-p 4 -c 8 --capacity 4"
+make headless   # simulation console, sans GTK  ex: make headless ARGS="-p 4 -c 8 --capacity 4"
 make help       # toutes les cibles
 ```
 

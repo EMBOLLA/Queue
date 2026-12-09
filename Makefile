@@ -125,10 +125,16 @@ CORE_OBJS := $(CORE_SRCS:%.c=$(OBJ_DIR)/%.o)
 GUI_OBJS  := $(GUI_SRCS:%.c=$(OBJ_DIR)/%.o)
 APP_OBJS  := $(APP_SRCS:%.c=$(OBJ_DIR)/%.o)
 TEST_OBJS := $(TEST_SRCS:%.c=$(OBJ_DIR)/%.o)
-ALL_OBJS  := $(CORE_OBJS) $(GUI_OBJS) $(APP_OBJS) $(TEST_OBJS)
+# Binaire printq-cli : headless uniquement, SANS GTK (main.c recompilé avec -DPQ_NO_GUI).
+# Plan B sur une machine sans GTK, et application complète sous TSan/ASan.
+CLI_MAIN_OBJ := $(OBJ_DIR)/cli/main.o
+HEADLESS_OBJ := $(OBJ_DIR)/$(SRC_DIR)/headless.o
+
+ALL_OBJS  := $(CORE_OBJS) $(GUI_OBJS) $(APP_OBJS) $(TEST_OBJS) $(CLI_MAIN_OBJ)
 
 CORE_LIB  := $(OUT_DIR)/lib$(PROJECT)_core.a
 APP_BIN   := $(OUT_DIR)/$(PROJECT)$(EXE)
+CLI_BIN   := $(OUT_DIR)/$(PROJECT)-cli$(EXE)
 TEST_BINS := $(TEST_SRCS:$(TEST_DIR)/%.c=$(OUT_DIR)/tests/%$(EXE))
 STRESS_BIN := $(OUT_DIR)/tests/test_stress$(EXE)
 
@@ -150,7 +156,7 @@ endif
 # -----------------------------------------------------------------------------
 #  Cibles principales
 # -----------------------------------------------------------------------------
-.PHONY: all core app tests test run headless release debug tsan asan helgrind \
+.PHONY: all core app cli tests test run headless release debug tsan asan helgrind \
         check-gtk compile-flags format clean distclean help info
 
 .DEFAULT_GOAL := all
@@ -160,6 +166,8 @@ all: core app
 core: $(CORE_LIB)
 
 app: check-gtk $(APP_BIN)
+
+cli: $(CLI_BIN)
 
 tests: $(TEST_BINS)
 
@@ -180,8 +188,9 @@ test: $(TEST_BINS)
 run: app
 	./$(APP_BIN) $(ARGS)
 
-headless: app
-	./$(APP_BIN) --headless $(ARGS)
+# Le mode console n'a pas besoin de GTK : on lance printq-cli.
+headless: cli
+	./$(CLI_BIN) $(ARGS)
 
 release:
 	@$(MAKE) --no-print-directory BUILD=release all
@@ -241,6 +250,17 @@ $(APP_BIN): $(APP_OBJS) $(GUI_OBJS) $(CORE_LIB)
 	@printf '  LD      %s\n' "$@"
 	$(Q)$(CC) $(LDFLAGS) -o $@ $(APP_OBJS) $(GUI_OBJS) $(CORE_LIB) $(GTK_LIBS) $(LDLIBS)
 
+$(CLI_BIN): $(CLI_MAIN_OBJ) $(HEADLESS_OBJ) $(CORE_LIB)
+	@mkdir -p $(@D)
+	@printf '  LD      %s\n' "$@"
+	$(Q)$(CC) $(LDFLAGS) -o $@ $(CLI_MAIN_OBJ) $(HEADLESS_OBJ) $(CORE_LIB) $(LDLIBS)
+
+# main.c compilé une seconde fois, sans GTK : seul le mode headless existe.
+$(CLI_MAIN_OBJ): $(SRC_DIR)/main.c
+	@mkdir -p $(@D)
+	@printf '  CC      %s (cli)\n' "$<"
+	$(Q)$(CC) $(CFLAGS) -DPQ_NO_GUI $(DEPFLAGS) -c $< -o $@
+
 # Les tests n'utilisent que la lib core : aucune dépendance à GTK.
 $(OUT_DIR)/tests/%$(EXE): $(OBJ_DIR)/$(TEST_DIR)/%.o $(CORE_LIB)
 	@mkdir -p $(@D)
@@ -290,7 +310,8 @@ help:
 	@echo "  core          uniquement $(CORE_LIB) (sans GTK)"
 	@echo "  test          compile et lance les tests"
 	@echo "  run           lance l'UI GTK           ex: make run ARGS='--printers 4'"
-	@echo "  headless      lance la simulation CLI  ex: make headless ARGS='--clients 8'"
+	@echo "  cli           printq-cli : mode headless seul, compilé SANS GTK"
+	@echo "  headless      lance printq-cli         ex: make headless ARGS='--clients 8'"
 	@echo "  release       build optimisé"
 	@echo "  tsan / asan   tests sous sanitizers (Linux/WSL)"
 	@echo "  helgrind      test de stress sous Helgrind (Linux/WSL)"
