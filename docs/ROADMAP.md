@@ -8,7 +8,7 @@ qu'il n'est pas rempli.
 
 ```mermaid
 flowchart TB
-    P0["Phase 0 : scaffold<br/>FAIT"]:::done --> P1["Phase 1 : job"]
+    P0["Phase 0 : scaffold<br/>FAIT"]:::done --> P1["Phase 1 : job<br/>FAIT"]:::done
     P1 --> P2["Phase 2 : file d'attente<br/>cœur de l'exposé"]
     P2 --> P3["Phase 3 : stats, imprimantes, clients"]
     P3 --> P4["Phase 4 : serveur"]
@@ -27,7 +27,7 @@ flowchart TB
 | Phase | Contenu | Critère de sortie | État |
 |---|---|---|---|
 | 0 | Repo, Makefile, infra `util/*`, stubs, tests, docs | `make` sans warning, `test_util` 11/11 | fait |
-| 1 | `core/job.c` | `test_job` passe | à faire |
+| 1 | `core/job.c` | `test_job` passe | fait (Windows + Linux, TSan propre) |
 | 2 | `core/job_queue.c` | `test_job_queue` et `test_stress` passent | à faire |
 | 3 | `core/stats.c`, `core/printer.c`, `core/client.c` | compilation sans warning, relecture | à faire |
 | 4 | `core/server.c` | `test_server` passe, `make test` entièrement vert | à faire |
@@ -41,11 +41,13 @@ flowchart TB
 
 Fichier : [src/core/job.c](../src/core/job.c)
 
-- [ ] `job_create` : validation des arguments, `calloc`, id via `atomic_fetch_add`
-- [ ] `job_destroy`, `job_request_cancel`, `job_is_cancel_requested`
-- [ ] `job_to_snapshot`, `job_state_is_terminal`, libellés, `job_snapshot_wait_ms`
+- [x] `job_create` : validation des arguments, `calloc`, id via `atomic_fetch_add`
+- [x] `job_destroy`, `job_request_cancel`, `job_is_cancel_requested`
+- [x] `job_to_snapshot`, `job_state_is_terminal`, libellés, `job_snapshot_wait_ms`
 
 **Sortie** : `make test` montre `test_job` en vert, y compris `test_ids_unique_across_threads`.
+Validé : 6/6 sous Windows et sous Linux (WSL), 50 exécutions d'affilée sans échec, aucun
+rapport de ThreadSanitizer.
 
 **Pour l'exposé** : remplacer temporairement `atomic_fetch_add` par `g_next_id++` et
 relancer le test d'unicité. Des doublons apparaissent (pas à chaque fois, d'où l'intérêt de
