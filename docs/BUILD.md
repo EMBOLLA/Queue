@@ -26,6 +26,7 @@
 | `Cannot create temporary file in C:\WINDOWS\` | `make` lancé depuis **Git Bash** : le runtime MSYS de Git et celui de MSYS2 se mélangent, gcc perd `TMP` | Utiliser le terminal UCRT64 ou PowerShell |
 | `mkdir: syntaxe incorrecte`, `for` inconnu | `mingw32-make` utilise `cmd.exe` | Utiliser `make` (`C:\msys64\usr\bin\make.exe`) |
 | `libgtk-4-1.dll introuvable` au lancement | `C:\msys64\ucrt64\bin` absent du PATH | L'ajouter au PATH (ou lancer depuis UCRT64) |
+| L'appli se ferme aussitôt, code `0xC0000139` (-1073741511), rien sur la console | Une **autre copie plus ancienne** de GLib/Pango/winpthread passe avant MSYS2 dans le PATH (par exemple `C:\Program Files\qemu`, Anaconda) : point d'entrée introuvable | `make run`, `make headless` et `make test` mettent déjà MSYS2 en tête. Pour lancer l'exe à la main : `$env:PATH = "C:\msys64\ucrt64\bin;" + $env:PATH`, ou déplacer `C:\msys64\ucrt64\bin` avant QEMU dans le PATH système. `where.exe libglib-2.0-0.dll` montre la copie chargée |
 | `make tsan` / `make asan` refusés | gcc/MinGW ne supporte pas les sanitizers | Utiliser WSL |
 
 ## Linux / WSL (Debian, Ubuntu, Kali)

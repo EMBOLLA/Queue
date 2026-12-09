@@ -71,6 +71,13 @@ DEPFLAGS  = -MMD -MP
 ifeq ($(PLATFORM),windows)
   # printf C99 conforme (%zu, %llu, PRIu64) + API Windows 10 pour la console.
   DEFINES += -D__USE_MINGW_ANSI_STDIO=1 -D_WIN32_WINNT=0x0A00
+  # Au lancement, les DLL de la toolchain (GLib, GTK, winpthread...) doivent
+  # passer AVANT d'éventuelles copies plus anciennes ailleurs dans le PATH
+  # (QEMU, Anaconda, Git...). Sinon : exit 0xC0000139 (point d'entrée introuvable).
+  TOOLCHAIN_BIN := $(shell dirname "$$(command -v $(CC))" 2>/dev/null)
+  RUN_ENV       := PATH="$(TOOLCHAIN_BIN):$$PATH"
+else
+  RUN_ENV       :=
 endif
 
 ifeq ($(BUILD),debug)
@@ -177,7 +184,7 @@ test: $(TEST_BINS)
 	for t in $(TEST_BINS); do \
 	    total=$$((total + 1)); \
 	    printf '\n\033[1m==> %s\033[0m\n' "$$t"; \
-	    ./$$t || fail=$$((fail + 1)); \
+	    $(RUN_ENV) ./$$t || fail=$$((fail + 1)); \
 	done; \
 	printf '\n'; \
 	if [ $$fail -ne 0 ]; then \
@@ -186,11 +193,11 @@ test: $(TEST_BINS)
 	printf '\033[32m%d/%d suites OK\033[0m\n' $$total $$total
 
 run: app
-	./$(APP_BIN) $(ARGS)
+	$(RUN_ENV) ./$(APP_BIN) $(ARGS)
 
 # Le mode console n'a pas besoin de GTK : on lance printq-cli.
 headless: cli
-	./$(CLI_BIN) $(ARGS)
+	$(RUN_ENV) ./$(CLI_BIN) $(ARGS)
 
 release:
 	@$(MAKE) --no-print-directory BUILD=release all
