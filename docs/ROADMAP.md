@@ -1,4 +1,4 @@
-# Roadmap
+ # Roadmap
 
 Ce document décrit les étapes, de l'état actuel (scaffold qui compile) jusqu'à l'exposé.
 Chaque phase a un **critère de sortie vérifiable** : on ne passe pas à la suivante tant

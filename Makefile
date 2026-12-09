@@ -28,8 +28,6 @@ BUILD      ?= debug
 SRC_DIR    := src
 TEST_DIR   := tests
 BUILD_ROOT := build
-OUT_DIR    := $(BUILD_ROOT)/$(BUILD)
-OBJ_DIR    := $(OUT_DIR)/obj
 
 # -----------------------------------------------------------------------------
 #  Détection de la plateforme
@@ -45,6 +43,12 @@ else
   PLATFORM := linux
   EXE      :=
 endif
+
+# Un dossier de build PAR PLATEFORME : Windows et WSL partagent le même dossier
+# source (/mnt/c/...). Sans cette séparation, make sous WSL trouve des .o Windows
+# « à jour » et tente de les lier dans un binaire Linux.
+OUT_DIR    := $(BUILD_ROOT)/$(PLATFORM)/$(BUILD)
+OBJ_DIR    := $(OUT_DIR)/obj
 
 # `cc` n'existe pas toujours sous MSYS2 : on force gcc sauf si l'utilisateur
 # a explicitement fourni CC (ligne de commande ou environnement).
@@ -133,6 +137,10 @@ STRESS_BIN := $(OUT_DIR)/tests/test_stress$(EXE)
 $(GUI_OBJS):  EXTRA_CFLAGS := $(GTK_CFLAGS)
 $(TEST_OBJS): EXTRA_CFLAGS := -I$(TEST_DIR)
 
+# Prérequis « order-only » : on vérifie GTK avant de compiler le moindre fichier
+# GUI, sans pour autant forcer leur recompilation à chaque build.
+$(GUI_OBJS): | check-gtk
+
 ifeq ($(V),1)
   Q :=
 else
@@ -194,13 +202,31 @@ else
 	valgrind --tool=helgrind --error-exitcode=1 ./$(STRESS_BIN)
 endif
 
+# Vérifie que pkg-config sait réellement fournir les flags de GTK4, et affiche
+# SA raison en cas d'échec. « GTK installé » ne suffit pas : il faut les headers
+# (paquet -dev) ET un pkg-config qui accepte toute la chaîne de dépendances.
+ifeq ($(PLATFORM),windows)
+  GTK_HINT := echo "  MSYS2 : un paquet manque ou n'est pas à la bonne version (mise à jour partielle)."; \
+              echo "          Dans le terminal MSYS2 UCRT64 : pacman -Syu  (relancer s'il le demande),"; \
+              echo "          puis : pacman -S --needed mingw-w64-ucrt-x86_64-gtk4 mingw-w64-ucrt-x86_64-pkgconf";
+else
+  GTK_HINT := echo "  Debian / Ubuntu / Kali : sudo apt install build-essential pkg-config libgtk-4-dev"; \
+              echo "  (libgtk-4-1 ou libgtk-3-0 seuls ne suffisent pas : il faut le paquet -dev)";
+endif
+
 check-gtk:
-# 	@if [ -z "$(GTK_LIBS)" ]; then \
-# 	    echo "ERREUR : '$(PKG_CONFIG) $(GTK_PKG)' introuvable."; \
-# 	    echo "  MSYS2  : pacman -S mingw-w64-ucrt-x86_64-gtk4"; \
-# 	    echo "  Debian : sudo apt install libgtk-4-dev"; \
-# 	    exit 1; \
-# 	fi
+	@if ! command -v $(PKG_CONFIG) >/dev/null 2>&1; then \
+	    echo "ERREUR : '$(PKG_CONFIG)' est introuvable, impossible de localiser GTK4."; \
+	    $(GTK_HINT) \
+	    exit 1; \
+	fi; \
+	if ! $(PKG_CONFIG) --exists --print-errors $(GTK_PKG); then \
+	    echo ""; \
+	    echo "ERREUR : pkg-config ne peut pas fournir les flags de $(GTK_PKG) (raison ci-dessus)."; \
+	    $(GTK_HINT) \
+	    echo "  Astuce : 'make core' et 'make test' fonctionnent sans GTK."; \
+	    exit 1; \
+	fi
 
 # -----------------------------------------------------------------------------
 #  Règles de construction
@@ -271,4 +297,5 @@ help:
 	@echo "  compile-flags génère compile_flags.txt pour clangd"
 	@echo "  format        clang-format sur tout le code"
 	@echo "  info          plateforme / compilateur / GTK détectés"
-	@echo "  clean         supprime build/"
+	@echo "  check-gtk     diagnostique l'installation de GTK4"
+	@echo "  clean         supprime build/ (toutes plateformes)"
