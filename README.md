@@ -104,6 +104,7 @@ flowchart LR
     TESTS --> T1["test_util.c : infra fournie"]
     TESTS --> T2["test_job.c, test_job_queue.c"]
     TESTS --> T3["test_stress.c : 8 prod. x 4 cons."]
+    TESTS --> T5["test_workers.c : stats, imprimante, client"]
     TESTS --> T4["test_server.c : intégration"]
 ```
 

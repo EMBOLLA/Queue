@@ -10,7 +10,7 @@ qu'il n'est pas rempli.
 flowchart TB
     P0["Phase 0 : scaffold<br/>FAIT"]:::done --> P1["Phase 1 : job<br/>FAIT"]:::done
     P1 --> P2["Phase 2 : file d'attente<br/>FAIT"]:::done
-    P2 --> P3["Phase 3 : stats, imprimantes, clients"]
+    P2 --> P3["Phase 3 : stats, imprimantes, clients<br/>FAIT"]:::done
     P3 --> P4["Phase 4 : serveur"]
     P4 --> P5["Phase 5 : mode headless"]
     P4 --> P7["Phase 7 : interface GTK"]
@@ -28,8 +28,8 @@ flowchart TB
 |---|---|---|---|
 | 0 | Repo, Makefile, infra `util/*`, stubs, tests, docs | `make` sans warning, `test_util` 11/11 | fait |
 | 1 | `core/job.c` | `test_job` passe | fait (Windows + Linux, TSan propre) |
-| 2 | `core/job_queue.c` | `test_job_queue` et `test_stress` passent | fait (Linux : TSan et ASan propres) |
-| 3 | `core/stats.c`, `core/printer.c`, `core/client.c` | compilation sans warning, relecture | à faire |
+| 2 | `core/job_queue.c` | `test_job_queue` et `test_stress` passent | fait (Windows + Linux, TSan et ASan propres) |
+| 3 | `core/stats.c`, `core/printer.c`, `core/client.c` | `test_workers` passe, sans warning | fait (Windows + Linux, TSan et ASan propres) |
 | 4 | `core/server.c` | `test_server` passe, `make test` entièrement vert | à faire |
 | 5 | `headless.c` | `make headless` déroule une simulation complète, Ctrl+C propre | à faire |
 | 6 | Validation sous Linux / WSL | `make tsan`, `make asan`, `make helgrind` sans rapport | à faire |
@@ -88,15 +88,31 @@ On obtient des pops sur une file vide ou un crash : c'est le piège du réveil i
 Fichiers : [stats.c](../src/core/stats.c), [printer.c](../src/core/printer.c),
 [client.c](../src/core/client.c)
 
-- [ ] `stats.c` : compteurs sous verrou, moyennes calculées hors verrou
-- [ ] `printer.c` : `printer_thread_main`, `printer_handoff`, `print_job` avec attente
+- [x] `stats.c` : compteurs sous verrou, moyennes calculées hors verrou
+- [x] `printer.c` : `printer_thread_main`, `printer_handoff`, `print_job` avec attente
       interruptible page par page
-- [ ] `printer.c` : pause, reprise, annulation, arrêt
-- [ ] `client.c` : `client_thread_main`, délai interruptible, tirage pages et priorité
-- [ ] `client.c` : `submit` appelé **hors** du verrou du client
+- [x] `printer.c` : pause, reprise, annulation, arrêt
+- [x] `client.c` : `client_thread_main`, délai interruptible, tirage pages et priorité
+- [x] `client.c` : `submit` appelé **hors** du verrou du client
+- [x] Suite dédiée [tests/test_workers.c](../tests/test_workers.c) (11 tests) : chaque module
+      est testé seul (imprimante branchée sur une vraie file, client sur un faux `submit`),
+      puis clients et imprimantes ensemble, sans `server.c`
 
-**Sortie** : tout compile sans warning. Ces modules n'ont pas de suite dédiée : ils sont
-couverts par `test_server` en phase 4.
+**Sortie** : tout compile sans warning et `test_workers` passe. Validé : 10 exécutions sous
+Windows et 15 sous Linux sans échec ; TSan et ASan/UBSan propres sur `test_job`,
+`test_job_queue`, `test_stress` et `test_workers`.
+
+Choix d'implémentation à connaître pour l'oral :
+
+- une page interrompue par une pause est **recommencée** à la reprise : `pages_printed` ne
+  compte que des pages complètes ;
+- l'arrêt (`printer_request_stop`) n'est pas une annulation : le job passe `FAILED`, pas
+  `CANCELLED`, ce qui permet de distinguer les deux dans les stats ;
+- `current_job` repasse à `NULL` **sous le verrou** avant l'appel de `on_done` : une fois le
+  job rendu, `printer_cancel_job` ne peut plus le trouver, donc plus d'accès à un job libéré ;
+- `client_start` met `running = true` **avant** `pthread_create`, sinon un
+  `client_is_running` appelé juste après pourrait voir `false` ;
+- les stats d'une page sont enregistrées après avoir relâché le verrou de l'imprimante.
 
 ## Phase 4 : serveur
 
