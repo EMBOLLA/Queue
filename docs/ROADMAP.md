@@ -11,7 +11,7 @@ flowchart TB
     P0["Phase 0 : scaffold<br/>FAIT"]:::done --> P1["Phase 1 : job<br/>FAIT"]:::done
     P1 --> P2["Phase 2 : file d'attente<br/>FAIT"]:::done
     P2 --> P3["Phase 3 : stats, imprimantes, clients<br/>FAIT"]:::done
-    P3 --> P4["Phase 4 : serveur"]
+    P3 --> P4["Phase 4 : serveur<br/>FAIT"]:::done
     P4 --> P5["Phase 5 : mode headless"]
     P4 --> P7["Phase 7 : interface GTK"]
     P5 --> P6["Phase 6 : validation Linux / WSL<br/>TSan, ASan, Helgrind"]
@@ -30,7 +30,7 @@ flowchart TB
 | 1 | `core/job.c` | `test_job` passe | fait (Windows + Linux, TSan propre) |
 | 2 | `core/job_queue.c` | `test_job_queue` et `test_stress` passent | fait (Windows + Linux, TSan et ASan propres) |
 | 3 | `core/stats.c`, `core/printer.c`, `core/client.c` | `test_workers` passe, sans warning | fait (Windows + Linux, TSan et ASan propres) |
-| 4 | `core/server.c` | `test_server` passe, `make test` entièrement vert | à faire |
+| 4 | `core/server.c` | `test_server` passe, `make test` entièrement vert | fait (6/6 suites, Windows + Linux, TSan et ASan propres) |
 | 5 | `headless.c` | `make headless` déroule une simulation complète, Ctrl+C propre | à faire |
 | 6 | Validation sous Linux / WSL | `make tsan`, `make asan`, `make helgrind` sans rapport | à faire |
 | 7 | `gui/*` | `make run` : soumettre, annuler, mettre en pause, fermer sans gel | à faire |
@@ -118,15 +118,31 @@ Choix d'implémentation à connaître pour l'oral :
 
 Fichier : [src/core/server.c](../src/core/server.c)
 
-- [ ] `server_create` avec nettoyage complet en cas d'échec (`goto fail`)
-- [ ] `server_start` : imprimantes d'abord, puis clients
-- [ ] `server_submit` : lire l'id **avant** le push
-- [ ] `server_cancel_job` via `job_queue_with_lock`
-- [ ] `on_job_finished`, historique circulaire
-- [ ] `server_stop` en respectant la séquence documentée (DRAIN et ABORT)
-- [ ] `server_get_snapshot`, `server_wait_idle`
+- [x] `server_create` avec nettoyage complet en cas d'échec (`goto fail`)
+- [x] `server_start` : imprimantes d'abord, puis clients
+- [x] `server_submit` : lire l'id **avant** le push
+- [x] `server_cancel_job` via `job_queue_with_lock`
+- [x] `on_job_finished`, historique circulaire
+- [x] `server_stop` en respectant la séquence documentée (DRAIN et ABORT)
+- [x] `server_get_snapshot`, `server_wait_idle`
 
-**Sortie** : `make test` affiche `5/5 suites OK`.
+**Sortie** : `make test` affiche `6/6 suites OK` (la suite `test_workers` de la phase 3
+s'ajoute aux 5 prévues). Validé : 15 exécutions de `test_server` sous Windows et 15 sous
+Linux sans échec ; TSan (y compris la détection d'inversion d'ordre de verrous) et
+ASan/UBSan propres sur les 6 suites.
+
+Choix d'implémentation à connaître pour l'oral :
+
+- `server_start` passe en `RUNNING` **avant** de lancer les clients, sinon leur première
+  soumission verrait `CREATED` et serait refusée ;
+- `server_submit` lit la phase puis relâche **immédiatement** `lifecycle_lock` avant le push,
+  qui peut bloquer ; si un arrêt survient entre les deux, le push voit la file fermée ;
+- en mode DRAIN, `server_stop` **relance les imprimantes en pause** : sinon elles ne videraient
+  jamais la file et leur `pthread_join` bloquerait pour toujours ;
+- en mode ABORT, un dernier `take_all` après les `join` rattrape un job poussé par un client
+  entre le premier `take_all` et la fermeture de la file ;
+- un job annulé en file est finalisé **après** avoir relâché le verrou de la file : seules la
+  recherche et le retrait se font sous ce verrou.
 
 ## Phase 5 : mode headless
 

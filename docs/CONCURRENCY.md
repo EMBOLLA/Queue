@@ -133,10 +133,12 @@ flowchart TB
     D -- ABORT --> E["job_queue_take_all()<br/>jobs restants CANCELLED et finalisés"]
     E --> F["printer_request_stop() x N<br/>impression interrompue entre deux pages (FAILED)"]
     F --> G
-    D -- DRAIN --> G["job_queue_close()<br/>broadcast : débloque les push (file pleine) ET les pop"]
+    D -- DRAIN --> R["printer_resume() des imprimantes en pause<br/>sinon la file ne se viderait jamais"]
+    R --> G["job_queue_close()<br/>broadcast : débloque les push (file pleine) ET les pop"]
     G --> H["client_join() x M"]
     H --> I["printer_join() x N<br/>en DRAIN, les imprimantes ont vidé la file"]
-    I --> J["lock(lifecycle) ; phase = STOPPED ; unlock"]
+    I --> K["job_queue_take_all() final<br/>job poussé pendant l'arrêt : CANCELLED"]
+    K --> J["lock(lifecycle) ; phase = STOPPED ; unlock"]
 ```
 
 Pourquoi fermer la file **avant** de joindre les clients ? Un client peut être bloqué dans
