@@ -9,7 +9,7 @@ qu'il n'est pas rempli.
 ```mermaid
 flowchart TB
     P0["Phase 0 : scaffold<br/>FAIT"]:::done --> P1["Phase 1 : job<br/>FAIT"]:::done
-    P1 --> P2["Phase 2 : file d'attente<br/>cœur de l'exposé"]
+    P1 --> P2["Phase 2 : file d'attente<br/>FAIT"]:::done
     P2 --> P3["Phase 3 : stats, imprimantes, clients"]
     P3 --> P4["Phase 4 : serveur"]
     P4 --> P5["Phase 5 : mode headless"]
@@ -28,7 +28,7 @@ flowchart TB
 |---|---|---|---|
 | 0 | Repo, Makefile, infra `util/*`, stubs, tests, docs | `make` sans warning, `test_util` 11/11 | fait |
 | 1 | `core/job.c` | `test_job` passe | fait (Windows + Linux, TSan propre) |
-| 2 | `core/job_queue.c` | `test_job_queue` et `test_stress` passent | à faire |
+| 2 | `core/job_queue.c` | `test_job_queue` et `test_stress` passent | fait (Linux : TSan et ASan propres) |
 | 3 | `core/stats.c`, `core/printer.c`, `core/client.c` | compilation sans warning, relecture | à faire |
 | 4 | `core/server.c` | `test_server` passe, `make test` entièrement vert | à faire |
 | 5 | `headless.c` | `make headless` déroule une simulation complète, Ctrl+C propre | à faire |
@@ -57,16 +57,28 @@ TSan). C'est une démonstration en direct d'une data race.
 
 Fichier : [src/core/job_queue.c](../src/core/job_queue.c)
 
-- [ ] Helpers FIFO intrusifs : `fifo_push_back`, `fifo_pop_front`, `fifo_remove_id`
-- [ ] `job_queue_create` / `destroy` (initialisation et nettoyage partiels corrects)
-- [ ] `job_queue_push` : boucle `while`, timeout, quota, fermeture
-- [ ] `job_queue_pop` : boucle `while`, aging, handoff, vidage après fermeture
-- [ ] `close` (double broadcast), `take_all`, `remove`, `remove_locked`, `with_lock`
-- [ ] `snapshot`, `size`, `count_by_owner`, `promotion_count`
-- [ ] `check_invariants_locked` sous `#ifdef PQ_DEBUG`, appelée à la fin de chaque opération
+- [x] Helpers FIFO intrusifs : `fifo_push_back`, `fifo_pop_front`, `fifo_remove_id`
+- [x] `job_queue_create` / `destroy` (initialisation et nettoyage partiels corrects)
+- [x] `job_queue_push` : boucle `while`, timeout, quota, fermeture
+- [x] `job_queue_pop` : boucle `while`, aging, handoff, vidage après fermeture
+- [x] `close` (double broadcast), `take_all`, `remove`, `remove_locked`, `with_lock`
+- [x] `snapshot`, `size`, `count_by_owner`, `promotion_count`
+- [x] `check_invariants_locked` sous `#ifdef PQ_DEBUG`, appelée à la fin de chaque opération
 
 **Sortie** : `test_job_queue` (13 tests) et `test_stress` (20 000 jobs) passent, plusieurs
-fois de suite.
+fois de suite. Validé sous Linux (WSL) : 20 répétitions sans échec, aucun rapport de
+ThreadSanitizer ni d'AddressSanitizer/UBSan.
+
+Choix d'implémentation à connaître pour l'oral :
+
+- le **quota** est une politique de refus, pas de backpressure : il est testé avant
+  l'attente (inutile de bloquer un producteur qui sera refusé), puis re-testé après ;
+- l'**aging** ne modifie jamais `enqueued_at_ms` : la priorité effective se recalcule à
+  chaque pop, en O(n) avec n ≤ capacité ;
+- `snapshot` est une lecture pure : il n'applique pas l'aging, l'ordre affiché est celui
+  d'avant le prochain pop ;
+- `signal` après un push ou un pop (un seul thread utile), `broadcast` après `close` et
+  `take_all` (tout le monde doit réévaluer).
 
 **Pour l'exposé** : remplacer un `while` par un `if` dans `pop` et relancer `test_stress`.
 On obtient des pops sur une file vide ou un crash : c'est le piège du réveil intempestif.

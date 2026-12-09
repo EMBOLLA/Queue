@@ -154,6 +154,8 @@ bool job_queue_is_closed(job_queue_t *queue);
  * @brief Retire TOUS les jobs restants d'un coup (arrêt ABORT).
  * @return tête d'une liste chaînée via job->next (propriété : l'appelant, qui
  *         doit parcourir, marquer CANCELLED/FAILED et détruire), ou NULL.
+ *         Lire `next` puis le remettre à NULL AVANT job_destroy (en debug,
+ *         job_destroy refuse un job encore chaîné).
  * @note Signale not_full en broadcast.
  */
 job_t *job_queue_take_all(job_queue_t *queue);
@@ -185,8 +187,9 @@ size_t job_queue_snapshot(job_queue_t *queue, job_snapshot_t *out, size_t max);
  * Rôle : permettre à server_cancel_job() de chercher atomiquement un job
  * « dans la file OU chez une imprimante » sans que le job puisse passer de
  * l'un à l'autre pendant la recherche (voir job_queue_handoff_fn).
- * `fn` ne doit appeler AUCUNE fonction job_queue_* (mutex non récursif ->
- * auto-deadlock) ; elle peut prendre les verrous printer/stats/log.
+ * `fn` ne doit appeler aucune fonction job_queue_* qui prend le verrou (mutex
+ * non récursif -> auto-deadlock) : seules les variantes suffixées `_locked`
+ * sont permises. Elle peut prendre les verrous printer/stats/log.
  * @return la valeur renvoyée par fn.
  */
 pq_status_t job_queue_with_lock(job_queue_t *queue, pq_status_t (*fn)(void *ctx), void *ctx);
