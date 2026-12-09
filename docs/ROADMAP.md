@@ -13,7 +13,7 @@ flowchart TB
     P2 --> P3["Phase 3 : stats, imprimantes, clients<br/>FAIT"]:::done
     P3 --> P4["Phase 4 : serveur<br/>FAIT"]:::done
     P4 --> P5["Phase 5 : mode headless<br/>FAIT"]:::done
-    P4 --> P7["Phase 7 : interface GTK"]
+    P4 --> P7["Phase 7 : interface GTK<br/>FAIT, clics à valider"]:::done
     P5 --> P6["Phase 6 : validation Linux / WSL<br/>TSan, ASan, Helgrind"]
     P6 --> P8["Phase 8 : préparation de l'exposé"]
     P7 --> P8
@@ -33,7 +33,7 @@ flowchart TB
 | 4 | `core/server.c` | `test_server` passe, `make test` entièrement vert | fait (6/6 suites, Windows + Linux, TSan et ASan propres) |
 | 5 | `headless.c` | `make headless` déroule une simulation complète, Ctrl+C propre | fait (Windows + Linux, `printq-cli` sous TSan et ASan propre) |
 | 6 | Validation sous Linux / WSL | `make tsan`, `make asan`, `make helgrind` sans rapport | à faire |
-| 7 | `gui/*` | `make run` : soumettre, annuler, mettre en pause, fermer sans gel | à faire |
+| 7 | `gui/*` | `make run` : soumettre, annuler, mettre en pause, fermer sans gel | fait sous Windows (affichage et fermeture vérifiés, clics à valider à la main) |
 | 8 | Slides, scénarios de démo, répétition | démo chronométrée, plan B headless prêt | à faire |
 | 9 | Extensions optionnelles | voir la liste en fin de document | optionnel |
 
@@ -194,14 +194,37 @@ comme preuves pour les slides.
 
 Fichiers : [src/gui/](../src/gui/)
 
-- [ ] `log_view` (le plus simple, utile pour déboguer le reste)
-- [ ] `job_list_view` (file et historique, bouton annuler)
-- [ ] `printer_panel` (cartes, progression, pause)
-- [ ] `submit_dialog` (soumission **non bloquante**)
-- [ ] `main_window` puis `app` (timer de rafraîchissement, arrêt propre)
+- [x] `log_view` (le plus simple, utile pour déboguer le reste)
+- [x] `job_list_view` (file et historique, bouton annuler)
+- [x] `printer_panel` (cartes, progression, pause)
+- [x] `submit_dialog` (soumission **non bloquante**)
+- [x] `main_window` puis `app` (timer de rafraîchissement, arrêt propre)
 
 **Sortie** : soumettre, annuler en file, annuler pendant l'impression, mettre en pause,
 fermer la fenêtre pendant une simulation chargée. Aucun gel, aucun crash.
+
+Vérifié automatiquement sous Windows : compilation sans warning, fenêtre affichée sans
+aucun avertissement GTK/GLib, rafraîchissement en direct (cartes, file, historique, logs,
+promotions par aging visibles « haute ↑ »), fermeture sous charge en environ 400 ms avec
+le code de sortie 0. **Reste à valider à la main** (pas de clic possible depuis l'outillage) :
+
+- [ ] « Nouveau job » : soumission OK, puis file pleine (`--capacity 2 -p 1`) : message d'erreur, aucun gel
+- [ ] « Annuler » sur un job en file, puis sur un job long en cours d'impression
+- [ ] « Pause » / « Reprendre » sur une imprimante en cours d'impression
+- [ ] Compilation et lancement sous Linux une fois `libgtk-4-dev` installé
+
+Choix d'implémentation à connaître pour l'oral :
+
+- **pull, pas push** : un timer GTK de 100 ms lit un snapshot ; les workers n'appellent
+  jamais GTK et ne connaissent pas la GUI ;
+- les logs passent par le `log_ring` vidé par le même timer : un worker n'attend jamais la GUI ;
+- `job_list_view` ne reconstruit la liste que si sa **signature** (hash FNV-1a du contenu
+  affiché) change : au repos, un tick ne coûte presque rien ;
+- le bouton Annuler ne connaît que l'**id** du job (copié), jamais un pointeur ;
+- la fenêtre de soumission appelle `server_submit` avec `timeout_ms = 0` : file pleine =
+  message, jamais d'attente dans le thread GTK ;
+- **fermer la fenêtre = arrêt ABORT**, quel que soit `--shutdown` : un DRAIN imprimerait toute
+  la file avec un processus encore vivant mais sans fenêtre.
 
 ## Phase 8 : préparation de l'exposé
 
