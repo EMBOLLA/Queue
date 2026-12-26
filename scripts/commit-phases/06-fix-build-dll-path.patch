@@ -1,0 +1,53 @@
+diff --git a/Makefile b/Makefile
+index 46780cc..8da1375 100644
+--- a/Makefile
++++ b/Makefile
+@@ -71,6 +71,13 @@ DEPFLAGS  = -MMD -MP
+ ifeq ($(PLATFORM),windows)
+   # printf C99 conforme (%zu, %llu, PRIu64) + API Windows 10 pour la console.
+   DEFINES += -D__USE_MINGW_ANSI_STDIO=1 -D_WIN32_WINNT=0x0A00
++  # Au lancement, les DLL de la toolchain (GLib, GTK, winpthread...) doivent
++  # passer AVANT d'éventuelles copies plus anciennes ailleurs dans le PATH
++  # (QEMU, Anaconda, Git...). Sinon : exit 0xC0000139 (point d'entrée introuvable).
++  TOOLCHAIN_BIN := $(shell dirname "$$(command -v $(CC))" 2>/dev/null)
++  RUN_ENV       := PATH="$(TOOLCHAIN_BIN):$$PATH"
++else
++  RUN_ENV       :=
+ endif
+ 
+ ifeq ($(BUILD),debug)
+@@ -177,7 +184,7 @@ test: $(TEST_BINS)
+ 	for t in $(TEST_BINS); do \
+ 	    total=$$((total + 1)); \
+ 	    printf '\n\033[1m==> %s\033[0m\n' "$$t"; \
+-	    ./$$t || fail=$$((fail + 1)); \
++	    $(RUN_ENV) ./$$t || fail=$$((fail + 1)); \
+ 	done; \
+ 	printf '\n'; \
+ 	if [ $$fail -ne 0 ]; then \
+@@ -186,11 +193,11 @@ test: $(TEST_BINS)
+ 	printf '\033[32m%d/%d suites OK\033[0m\n' $$total $$total
+ 
+ run: app
+-	./$(APP_BIN) $(ARGS)
++	$(RUN_ENV) ./$(APP_BIN) $(ARGS)
+ 
+ # Le mode console n'a pas besoin de GTK : on lance printq-cli.
+ headless: cli
+-	./$(CLI_BIN) $(ARGS)
++	$(RUN_ENV) ./$(CLI_BIN) $(ARGS)
+ 
+ release:
+ 	@$(MAKE) --no-print-directory BUILD=release all
+diff --git a/docs/BUILD.md b/docs/BUILD.md
+index 4e0fd87..e7c1d55 100644
+--- a/docs/BUILD.md
++++ b/docs/BUILD.md
+@@ -26,6 +26,7 @@
+ | `Cannot create temporary file in C:\WINDOWS\` | `make` lancé depuis **Git Bash** : le runtime MSYS de Git et celui de MSYS2 se mélangent, gcc perd `TMP` | Utiliser le terminal UCRT64 ou PowerShell |
+ | `mkdir: syntaxe incorrecte`, `for` inconnu | `mingw32-make` utilise `cmd.exe` | Utiliser `make` (`C:\msys64\usr\bin\make.exe`) |
+ | `libgtk-4-1.dll introuvable` au lancement | `C:\msys64\ucrt64\bin` absent du PATH | L'ajouter au PATH (ou lancer depuis UCRT64) |
++| L'appli se ferme aussitôt, code `0xC0000139` (-1073741511), rien sur la console | Une **autre copie plus ancienne** de GLib/Pango/winpthread passe avant MSYS2 dans le PATH (par exemple `C:\Program Files\qemu`, Anaconda) : point d'entrée introuvable | `make run`, `make headless` et `make test` mettent déjà MSYS2 en tête. Pour lancer l'exe à la main : `$env:PATH = "C:\msys64\ucrt64\bin;" + $env:PATH`, ou déplacer `C:\msys64\ucrt64\bin` avant QEMU dans le PATH système. `where.exe libglib-2.0-0.dll` montre la copie chargée |
+ | `make tsan` / `make asan` refusés | gcc/MinGW ne supporte pas les sanitizers | Utiliser WSL |
+ 
+ ## Linux / WSL (Debian, Ubuntu, Kali)

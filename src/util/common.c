@@ -20,6 +20,7 @@ static const char *const STATUS_STRINGS[PQ_STATUS_COUNT] = {
     [PQ_ERR_NOT_FOUND]       = "introuvable",
     [PQ_ERR_INVALID_STATE]   = "état invalide",
     [PQ_ERR_QUOTA_EXCEEDED]  = "quota utilisateur atteint",
+    [PQ_ERR_LIMIT_REACHED]   = "limite atteinte",
     [PQ_ERR_THREAD]          = "erreur pthread",
     [PQ_ERR_IO]              = "erreur d'entrée/sortie",
     [PQ_ERR_NOT_IMPLEMENTED] = "non implémenté",

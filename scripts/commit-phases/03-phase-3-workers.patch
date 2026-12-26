@@ -1,0 +1,1566 @@
+diff --git a/README.md b/README.md
+index 3485df1..a78376a 100644
+--- a/README.md
++++ b/README.md
+@@ -104,6 +104,7 @@ flowchart LR
+     TESTS --> T1["test_util.c : infra fournie"]
+     TESTS --> T2["test_job.c, test_job_queue.c"]
+     TESTS --> T3["test_stress.c : 8 prod. x 4 cons."]
++    TESTS --> T5["test_workers.c : stats, imprimante, client"]
+     TESTS --> T4["test_server.c : intégration"]
+ ```
+ 
+diff --git a/docs/ROADMAP.md b/docs/ROADMAP.md
+index 473e307..bc145e3 100644
+--- a/docs/ROADMAP.md
++++ b/docs/ROADMAP.md
+@@ -10,7 +10,7 @@ qu'il n'est pas rempli.
+ flowchart TB
+     P0["Phase 0 : scaffold<br/>FAIT"]:::done --> P1["Phase 1 : job<br/>FAIT"]:::done
+     P1 --> P2["Phase 2 : file d'attente<br/>FAIT"]:::done
+-    P2 --> P3["Phase 3 : stats, imprimantes, clients"]
++    P2 --> P3["Phase 3 : stats, imprimantes, clients<br/>FAIT"]:::done
+     P3 --> P4["Phase 4 : serveur"]
+     P4 --> P5["Phase 5 : mode headless"]
+     P4 --> P7["Phase 7 : interface GTK"]
+@@ -28,8 +28,8 @@ flowchart TB
+ |---|---|---|---|
+ | 0 | Repo, Makefile, infra `util/*`, stubs, tests, docs | `make` sans warning, `test_util` 11/11 | fait |
+ | 1 | `core/job.c` | `test_job` passe | fait (Windows + Linux, TSan propre) |
+-| 2 | `core/job_queue.c` | `test_job_queue` et `test_stress` passent | fait (Linux : TSan et ASan propres) |
+-| 3 | `core/stats.c`, `core/printer.c`, `core/client.c` | compilation sans warning, relecture | à faire |
++| 2 | `core/job_queue.c` | `test_job_queue` et `test_stress` passent | fait (Windows + Linux, TSan et ASan propres) |
++| 3 | `core/stats.c`, `core/printer.c`, `core/client.c` | `test_workers` passe, sans warning | fait (Windows + Linux, TSan et ASan propres) |
+ | 4 | `core/server.c` | `test_server` passe, `make test` entièrement vert | à faire |
+ | 5 | `headless.c` | `make headless` déroule une simulation complète, Ctrl+C propre | à faire |
+ | 6 | Validation sous Linux / WSL | `make tsan`, `make asan`, `make helgrind` sans rapport | à faire |
+@@ -88,15 +88,31 @@ On obtient des pops sur une file vide ou un crash : c'est le piège du réveil i
+ Fichiers : [stats.c](../src/core/stats.c), [printer.c](../src/core/printer.c),
+ [client.c](../src/core/client.c)
+ 
+-- [ ] `stats.c` : compteurs sous verrou, moyennes calculées hors verrou
+-- [ ] `printer.c` : `printer_thread_main`, `printer_handoff`, `print_job` avec attente
++- [x] `stats.c` : compteurs sous verrou, moyennes calculées hors verrou
++- [x] `printer.c` : `printer_thread_main`, `printer_handoff`, `print_job` avec attente
+       interruptible page par page
+-- [ ] `printer.c` : pause, reprise, annulation, arrêt
+-- [ ] `client.c` : `client_thread_main`, délai interruptible, tirage pages et priorité
+-- [ ] `client.c` : `submit` appelé **hors** du verrou du client
++- [x] `printer.c` : pause, reprise, annulation, arrêt
++- [x] `client.c` : `client_thread_main`, délai interruptible, tirage pages et priorité
++- [x] `client.c` : `submit` appelé **hors** du verrou du client
++- [x] Suite dédiée [tests/test_workers.c](../tests/test_workers.c) (11 tests) : chaque module
++      est testé seul (imprimante branchée sur une vraie file, client sur un faux `submit`),
++      puis clients et imprimantes ensemble, sans `server.c`
+ 
+-**Sortie** : tout compile sans warning. Ces modules n'ont pas de suite dédiée : ils sont
+-couverts par `test_server` en phase 4.
++**Sortie** : tout compile sans warning et `test_workers` passe. Validé : 10 exécutions sous
++Windows et 15 sous Linux sans échec ; TSan et ASan/UBSan propres sur `test_job`,
++`test_job_queue`, `test_stress` et `test_workers`.
++
++Choix d'implémentation à connaître pour l'oral :
++
++- une page interrompue par une pause est **recommencée** à la reprise : `pages_printed` ne
++  compte que des pages complètes ;
++- l'arrêt (`printer_request_stop`) n'est pas une annulation : le job passe `FAILED`, pas
++  `CANCELLED`, ce qui permet de distinguer les deux dans les stats ;
++- `current_job` repasse à `NULL` **sous le verrou** avant l'appel de `on_done` : une fois le
++  job rendu, `printer_cancel_job` ne peut plus le trouver, donc plus d'accès à un job libéré ;
++- `client_start` met `running = true` **avant** `pthread_create`, sinon un
++  `client_is_running` appelé juste après pourrait voir `false` ;
++- les stats d'une page sont enregistrées après avoir relâché le verrou de l'imprimante.
+ 
+ ## Phase 4 : serveur
+ 
+diff --git a/src/core/client.c b/src/core/client.c
+index 436396b..7a3b72c 100644
+--- a/src/core/client.c
++++ b/src/core/client.c
+@@ -1,32 +1,17 @@
+ /**
+  * @file client.c
+- * @brief Thread producteur (utilisateur simulé), À IMPLÉMENTER.
++ * @brief Thread producteur : utilisateur simulé (phase 3).
+  *
+- * Fonction statique à écrire, passée à pthread_create :
+- * @code
+- *   static void *client_thread_main(void *arg) {
+- *       client_t *c = arg;
+- *       log_set_thread_name(c->cfg.name);
+- *       rng_seed(&c->rng, c->cfg.seed);
+- *       for (uint32_t i = 0; c->cfg.job_count == 0 || i < c->cfg.job_count; ++i) {
+- *           // 1. attente interruptible
+- *           delay = rng_range(&c->rng, min_delay, max_delay);
+- *           lock ; deadline = now + delay ;
+- *           while (!stop_requested && cond_timedwait(wake, deadline) != ETIMEDOUT) {}
+- *           stop = stop_requested ; unlock ;  if (stop) break;
+- *           // 2. tirage du document (HORS verrou : RNG privé)
+- *           pages = rng_range(...) ; prio = tirage selon high/low pct ;
+- *           snprintf(title, ..., "%s-doc-%03u.pdf", name, i + 1);
+- *           // 3. soumission (peut BLOQUER si file pleine : backpressure)
+- *           st = c->submit(c->submit_ctx, name, title, pages, prio, &id);
+- *           lock ; st == PQ_OK ? submitted++ : rejected++ ; unlock ;
+- *           if (st == PQ_ERR_QUEUE_CLOSED) break;
+- *       }
+- *       lock ; running = false ; unlock ; return NULL;
+- *   }
+- * @endcode
+- * Piège : ne JAMAIS appeler submit en tenant c->lock (submit peut bloquer
+- * longtemps sur la file -> client_request_stop/get_snapshot bloqués aussi).
++ * Le thread boucle : attente aléatoire (interruptible) -> tirage d'un document
++ * -> soumission via la fonction `submit` injectée (le client ne connaît pas
++ * le serveur : inversion de dépendance, voir client.h).
++ *
++ * Deux règles de concurrence à retenir :
++ *  - le RNG est PRIVÉ au thread (rand() partage un état global : data race) ;
++ *  - submit est appelé SANS tenir c->lock. submit peut bloquer longtemps
++ *    (file pleine, backpressure) ; tenir le verrou du client pendant ce temps
++ *    bloquerait aussi client_request_stop et client_get_snapshot, donc l'arrêt
++ *    du serveur et le rafraîchissement de la GUI.
+  */
+ #include "core/client.h"
+ 
+@@ -61,52 +46,221 @@ struct client {
+     uint32_t rejected;
+ };
+ 
+-client_t *client_create(const client_config_t *config, client_submit_fn submit, void *submit_ctx)
++/* ========================================================================= */
++/*  Fonctions internes                                                        */
++/* ========================================================================= */
++
++/**
++ * Attend `delay_ms`, de façon interruptible par client_request_stop.
++ * @return true si un arrêt a été demandé (le thread doit sortir).
++ */
++static bool wait_or_stop(client_t *c, uint32_t delay_ms)
++{
++    PQ_PTHREAD_CHECK(pthread_mutex_lock(&c->lock));
++    struct timespec deadline;
++    time_deadline_from_now(&deadline, delay_ms);
++    while (!c->stop_requested) {
++        int rc = pthread_cond_timedwait(&c->wake, &c->lock, &deadline);
++        if (rc == ETIMEDOUT) {
++            break;
++        }
++        if (rc != 0) {
++            PQ_PANIC("pthread_cond_timedwait a échoué");
++        }
++    }
++    bool stop = c->stop_requested;
++    PQ_PTHREAD_CHECK(pthread_mutex_unlock(&c->lock));
++    return stop;
++}
++
++/** Tire une priorité selon les pourcentages de la config (RNG privé, sans verrou). */
++static job_priority_t draw_priority(client_t *c)
++{
++    uint32_t r = rng_range(&c->rng, 0, 99);
++    if (r < c->cfg.high_priority_pct) {
++        return JOB_PRIORITY_HIGH;
++    }
++    if (r < c->cfg.high_priority_pct + c->cfg.low_priority_pct) {
++        return JOB_PRIORITY_LOW;
++    }
++    return JOB_PRIORITY_NORMAL;
++}
++
++/** Boucle du thread client (passée à pthread_create). */
++static void *client_thread_main(void *arg)
+ {
+-    /* TODO: valider (submit non NULL, min <= max), calloc, copier, init mutex/cond. */
+-    PQ_UNUSED(config);
+-    PQ_UNUSED(submit);
+-    PQ_UNUSED(submit_ctx);
++    client_t *c = arg;
++    log_set_thread_name(c->cfg.name);
++    rng_seed(&c->rng, c->cfg.seed);
++    if (c->cfg.job_count == 0) {
++        LOG_INFO("démarre (soumissions illimitées)");
++    } else {
++        LOG_INFO("démarre (%u job(s) à soumettre)", c->cfg.job_count);
++    }
++
++    for (uint32_t i = 0; c->cfg.job_count == 0 || i < c->cfg.job_count; ++i) {
++        /* 1. Attente interruptible entre deux soumissions. */
++        uint32_t delay = rng_range(&c->rng, c->cfg.min_delay_ms, c->cfg.max_delay_ms);
++        if (wait_or_stop(c, delay)) {
++            break;
++        }
++
++        /* 2. Tirage du document : RNG privé, aucun verrou. */
++        uint32_t pages = rng_range(&c->rng, c->cfg.min_pages, c->cfg.max_pages);
++        job_priority_t prio = draw_priority(c);
++        char title[PQ_TITLE_MAX];
++        snprintf(title, sizeof title, "%s-doc-%03u.pdf", c->cfg.name, i + 1);
++
++        /* 3. Soumission, SANS tenir c->lock : peut bloquer (backpressure). */
++        job_id_t id = JOB_ID_INVALID;
++        pq_status_t st = c->submit(c->submit_ctx, c->cfg.name, title, pages, prio, &id);
++
++        PQ_PTHREAD_CHECK(pthread_mutex_lock(&c->lock));
++        if (st == PQ_OK) {
++            c->submitted++;
++        } else {
++            c->rejected++;
++        }
++        PQ_PTHREAD_CHECK(pthread_mutex_unlock(&c->lock));
++
++        if (st == PQ_ERR_QUEUE_CLOSED || st == PQ_ERR_INVALID_STATE) {
++            break; /* le serveur s'arrête : inutile d'insister */
++        }
++    }
++
++    PQ_PTHREAD_CHECK(pthread_mutex_lock(&c->lock));
++    c->running = false;
++    uint32_t submitted = c->submitted;
++    uint32_t rejected = c->rejected;
++    PQ_PTHREAD_CHECK(pthread_mutex_unlock(&c->lock));
++    LOG_INFO("terminé : %u soumis, %u refusé(s)", submitted, rejected);
+     return NULL;
+ }
+ 
++/* ========================================================================= */
++/*  API publique                                                              */
++/* ========================================================================= */
++
++client_t *client_create(const client_config_t *config, client_submit_fn submit, void *submit_ctx)
++{
++    if (config == NULL || submit == NULL || config->min_delay_ms > config->max_delay_ms ||
++        config->min_pages == 0 || config->min_pages > config->max_pages ||
++        config->high_priority_pct + config->low_priority_pct > 100) {
++        return NULL;
++    }
++    client_t *c = calloc(1, sizeof *c);
++    if (c == NULL) {
++        LOG_ERROR("client_create : mémoire insuffisante");
++        return NULL;
++    }
++    c->cfg = *config;
++    c->cfg.name[PQ_NAME_MAX - 1] = '\0'; /* garantit une chaîne terminée */
++    c->submit = submit;
++    c->submit_ctx = submit_ctx;
++
++    if (pthread_mutex_init(&c->lock, NULL) != 0) {
++        free(c);
++        return NULL;
++    }
++    if (pthread_cond_init(&c->wake, NULL) != 0) {
++        pthread_mutex_destroy(&c->lock);
++        free(c);
++        return NULL;
++    }
++    return c;
++}
++
+ void client_destroy(client_t *client)
+ {
+-    /* TODO */
+-    PQ_UNUSED(client);
++    if (client == NULL) {
++        return;
++    }
++    if (client->thread_started) {
++        PQ_PANIC("client_destroy : le thread n'a pas été joint");
++    }
++    pthread_cond_destroy(&client->wake);
++    pthread_mutex_destroy(&client->lock);
++    free(client);
+ }
+ 
+ pq_status_t client_start(client_t *client)
+ {
+-    /* TODO: running = true AVANT pthread_create (sinon client_is_running peut
+-     *       renvoyer false juste après start : course). */
+-    PQ_UNUSED(client);
+-    return PQ_ERR_NOT_IMPLEMENTED;
++    if (client == NULL) {
++        return PQ_ERR_INVALID_ARG;
++    }
++    if (client->thread_started) {
++        return PQ_ERR_INVALID_STATE;
++    }
++    /* running = true AVANT pthread_create : sinon un client_is_running()
++     * appelé juste après start pourrait voir false (le thread n'a pas encore
++     * été ordonnancé) et conclure à tort que le client a fini. */
++    PQ_PTHREAD_CHECK(pthread_mutex_lock(&client->lock));
++    client->running = true;
++    client->stop_requested = false;
++    PQ_PTHREAD_CHECK(pthread_mutex_unlock(&client->lock));
++
++    int rc = pthread_create(&client->thread, NULL, client_thread_main, client);
++    if (rc != 0) {
++        PQ_PTHREAD_CHECK(pthread_mutex_lock(&client->lock));
++        client->running = false;
++        PQ_PTHREAD_CHECK(pthread_mutex_unlock(&client->lock));
++        LOG_ERROR("%s : pthread_create a échoué (code %d)", client->cfg.name, rc);
++        return PQ_ERR_THREAD;
++    }
++    client->thread_started = true;
++    return PQ_OK;
+ }
+ 
+ void client_request_stop(client_t *client)
+ {
+-    /* TODO: lock ; stop_requested = true ; signal(wake) ; unlock. */
+-    PQ_UNUSED(client);
++    if (client == NULL) {
++        return;
++    }
++    PQ_PTHREAD_CHECK(pthread_mutex_lock(&client->lock));
++    client->stop_requested = true;
++    PQ_PTHREAD_CHECK(pthread_cond_signal(&client->wake));
++    PQ_PTHREAD_CHECK(pthread_mutex_unlock(&client->lock));
+ }
+ 
+ pq_status_t client_join(client_t *client)
+ {
+-    /* TODO */
+-    PQ_UNUSED(client);
+-    return PQ_ERR_NOT_IMPLEMENTED;
++    if (client == NULL) {
++        return PQ_ERR_INVALID_ARG;
++    }
++    if (!client->thread_started) {
++        return PQ_ERR_INVALID_STATE;
++    }
++    int rc = pthread_join(client->thread, NULL);
++    if (rc != 0) {
++        LOG_ERROR("%s : pthread_join a échoué (code %d)", client->cfg.name, rc);
++        return PQ_ERR_THREAD;
++    }
++    client->thread_started = false;
++    return PQ_OK;
+ }
+ 
+ bool client_is_running(client_t *client)
+ {
+-    /* TODO */
+-    PQ_UNUSED(client);
+-    return false;
++    if (client == NULL) {
++        return false;
++    }
++    PQ_PTHREAD_CHECK(pthread_mutex_lock(&client->lock));
++    bool running = client->running;
++    PQ_PTHREAD_CHECK(pthread_mutex_unlock(&client->lock));
++    return running;
+ }
+ 
+ void client_get_snapshot(client_t *client, client_snapshot_t *out)
+ {
+-    /* TODO */
+-    PQ_UNUSED(client);
+-    PQ_UNUSED(out);
++    if (client == NULL || out == NULL) {
++        return;
++    }
++    out->id = client->cfg.id; /* immuables : hors verrou */
++    pq_strlcpy(out->name, sizeof out->name, client->cfg.name);
++    out->job_count = client->cfg.job_count;
++    PQ_PTHREAD_CHECK(pthread_mutex_lock(&client->lock));
++    out->running = client->running;
++    out->submitted = client->submitted;
++    out->rejected = client->rejected;
++    PQ_PTHREAD_CHECK(pthread_mutex_unlock(&client->lock));
+ }
+diff --git a/src/core/printer.c b/src/core/printer.c
+index 75c33ec..6a17b0f 100644
+--- a/src/core/printer.c
++++ b/src/core/printer.c
+@@ -1,50 +1,27 @@
+ /**
+  * @file printer.c
+- * @brief Thread consommateur (imprimante simulée) (À IMPLÉMENTER).
++ * @brief Thread consommateur : imprimante simulée (phase 3).
+  *
+- * Fonctions statiques à écrire :
++ * Trois fonctions statiques portent toute la logique :
++ *  - printer_thread_main : la boucle du thread (pause -> pop -> imprimer -> rendre) ;
++ *  - printer_handoff     : transfert de propriété, appelé par job_queue_pop SOUS
++ *                          le verrou de la file (ordre queue -> printer respecté) ;
++ *  - print_job           : impression page par page, avec attente INTERRUPTIBLE.
+  *
+- * 1) static void *printer_thread_main(void *arg)       // passée à pthread_create
+- * @code
+- *   printer_t *p = arg;
+- *   log_set_thread_name(p->name);
+- *   LOG_INFO("démarrée (%u ms/page)", p->ms_per_page);
+- *   for (;;) {
+- *       // a) respecter la pause / l'arrêt AVANT de prendre un job
+- *       lock(p) ; while (p->paused && !p->stop_requested) cond_wait(wake) ;
+- *       stop = p->stop_requested ; if (!stop) p->state = IDLE ; unlock(p)
+- *       if (stop) break;
+- *       // b) prendre un job (bloquant) : le handoff le pose dans current_job
+- *       st = job_queue_pop(p->queue, &job, printer_handoff, p);
+- *       if (st == PQ_ERR_QUEUE_CLOSED) break;
+- *       // c) imprimer
+- *       print_job(p, job);
+- *       // d) rendre le job : current_job = NULL SOUS verrou, PUIS callback hors verrou
+- *       p->on_done(job, p->on_done_ctx);
+- *   }
+- *   lock ; state = STOPPED ; unlock ; LOG_INFO("arrêtée") ; return NULL;
+- * @endcode
++ * Pourquoi pthread_cond_timedwait et pas sleep() pour simuler une page ?
++ * Un sleep() rendrait l'imprimante sourde pendant toute la page : pause,
++ * annulation et arrêt attendraient la fin du sommeil. Avec timedwait sur la
++ * condition `wake`, printer_pause / printer_cancel_job / printer_request_stop
++ * réveillent le thread immédiatement ; s'il n'est pas réveillé, l'échéance
++ * (ETIMEDOUT) signifie « page terminée ».
+  *
+- * 2) static void printer_handoff(job_t *job, void *user_data)   // sous verrou FILE
+- *      lock(p) ; current_job = job ; job->state = PRINTING ; job->printer_id = p->id ;
+- *      job->started_at_ms = now ; p->state = PRINTING (ou PAUSED si paused) ; unlock(p)
+- *
+- * 3) static void print_job(printer_t *p, job_t *job)
+- *      si le job a déjà cancel_requested -> CANCELLED sans imprimer ;
+- *      pour chaque page :
+- *        lock(p)
+- *        deadline = maintenant + ms_per_page
+- *        boucle : tant que !stop && !cancel :
+- *                   si paused  -> cond_wait(wake)  (et à la reprise : nouveau deadline)
+- *                   sinon      -> rc = cond_timedwait(wake, deadline) ; ETIMEDOUT => page finie
+- *        si cancel -> CANCELLED ; si stop -> FAILED ; sinon pages_printed++ (job et p)
+- *        unlock(p) ; stats_record_page(...) hors verrou imprimante si possible
+- *      état final DONE si toutes les pages ; finished_at_ms ; jobs_done++ ;
+- *      current_job = NULL ; state = IDLE, tout cela SOUS lock(p).
++ * Choix assumé : une page interrompue par une pause est RECOMMENCÉE à la
++ * reprise (le compteur pages_printed ne compte que les pages complètes).
+  */
+ #include "core/printer.h"
+ 
+ #include <errno.h>
++#include <inttypes.h>
+ #include <pthread.h>
+ #include <stdlib.h>
+ 
+@@ -77,88 +54,343 @@ struct printer {
+     uint64_t pages_printed;
+ };
+ 
++/* ========================================================================= */
++/*  Fonctions internes                                                        */
++/* ========================================================================= */
++
++/**
++ * Transfert de propriété file -> imprimante. Appelée par job_queue_pop SOUS
++ * le verrou de la file : prend ensuite le verrou de l'imprimante, ce qui
++ * respecte l'ordre global queue -> printer. Courte et non bloquante.
++ */
++static void printer_handoff(job_t *job, void *user_data)
++{
++    printer_t *p = user_data;
++    PQ_PTHREAD_CHECK(pthread_mutex_lock(&p->lock));
++    p->current_job = job;
++    job->state = JOB_STATE_PRINTING;
++    job->printer_id = p->id;
++    job->started_at_ms = time_now_ms();
++    p->state = p->paused ? PRINTER_STATE_PAUSED : PRINTER_STATE_PRINTING;
++    PQ_PTHREAD_CHECK(pthread_mutex_unlock(&p->lock));
++}
++
++/**
++ * Attend la durée d'UNE page, de façon interruptible. Suppose p->lock détenu.
++ * @return true si la page est terminée (échéance atteinte), false si
++ *         l'attente a été interrompue (arrêt, pause ou annulation).
++ */
++static bool wait_one_page_locked(printer_t *p, const job_t *job)
++{
++    struct timespec deadline;
++    time_deadline_from_now(&deadline, p->ms_per_page); /* calculée UNE fois */
++    while (!p->stop_requested && !p->paused && !job_is_cancel_requested(job)) {
++        int rc = pthread_cond_timedwait(&p->wake, &p->lock, &deadline);
++        if (rc == ETIMEDOUT) {
++            return true;
++        }
++        if (rc != 0) {
++            PQ_PANIC("pthread_cond_timedwait a échoué");
++        }
++        /* rc == 0 : réveil (signal ou intempestif), on re-teste le prédicat. */
++    }
++    return false;
++}
++
++/**
++ * Imprime `job` page par page et le passe dans un état terminal.
++ * En sortie : current_job == NULL (sous verrou), le job n'est plus visible
++ * par printer_cancel_job et peut être rendu au serveur.
++ */
++static void print_job(printer_t *p, job_t *job)
++{
++    LOG_INFO("impression du job #%" PRIu64 " (%s, \"%s\", %u page(s), priorité %s)", job->id,
++             job->owner, job->title, job->pages, job_priority_str(job->priority));
++
++    job_state_t final_state = JOB_STATE_DONE;
++
++    PQ_PTHREAD_CHECK(pthread_mutex_lock(&p->lock));
++    while (job->pages_printed < job->pages) {
++        if (p->stop_requested) {
++            final_state = JOB_STATE_FAILED; /* arrêt ABORT : ce n'est pas une annulation */
++            break;
++        }
++        if (job_is_cancel_requested(job)) {
++            final_state = JOB_STATE_CANCELLED;
++            break;
++        }
++        if (p->paused) {
++            p->state = PRINTER_STATE_PAUSED;
++            PQ_PTHREAD_CHECK(pthread_cond_wait(&p->wake, &p->lock));
++            continue; /* re-tester arrêt / annulation / pause */
++        }
++        p->state = PRINTER_STATE_PRINTING;
++        if (!wait_one_page_locked(p, job)) {
++            continue; /* interrompu : la page en cours sera recommencée */
++        }
++        job->pages_printed++;
++        p->pages_printed++;
++
++        /* Stats HORS du verrou de l'imprimante : section critique minimale.
++         * (stats après printer serait aussi autorisé par l'ordre global.) */
++        PQ_PTHREAD_CHECK(pthread_mutex_unlock(&p->lock));
++        stats_record_page(p->stats);
++        PQ_PTHREAD_CHECK(pthread_mutex_lock(&p->lock));
++    }
++
++    job->state = final_state;
++    job->finished_at_ms = time_now_ms();
++    p->jobs_done++;
++    p->current_job = NULL; /* à partir d'ici, plus personne ne peut annuler ce job */
++    p->state = p->paused ? PRINTER_STATE_PAUSED : PRINTER_STATE_IDLE;
++    uint32_t printed = job->pages_printed;
++    PQ_PTHREAD_CHECK(pthread_mutex_unlock(&p->lock));
++
++    LOG_INFO("job #%" PRIu64 " %s (%u/%u page(s))", job->id, job_state_str(final_state), printed,
++             job->pages);
++}
++
++/** Boucle du thread imprimante (passée à pthread_create). */
++static void *printer_thread_main(void *arg)
++{
++    printer_t *p = arg;
++    log_set_thread_name(p->name);
++    LOG_INFO("démarrée (%u ms/page)", p->ms_per_page);
++
++    for (;;) {
++        /* a) Respecter la pause et l'arrêt AVANT de prendre un job. */
++        PQ_PTHREAD_CHECK(pthread_mutex_lock(&p->lock));
++        while (p->paused && !p->stop_requested) {
++            p->state = PRINTER_STATE_PAUSED;
++            PQ_PTHREAD_CHECK(pthread_cond_wait(&p->wake, &p->lock));
++        }
++        bool stop = p->stop_requested;
++        if (!stop) {
++            p->state = PRINTER_STATE_IDLE;
++        }
++        PQ_PTHREAD_CHECK(pthread_mutex_unlock(&p->lock));
++        if (stop) {
++            break;
++        }
++
++        /* b) Prendre un job. Bloquant, SANS tenir le verrou de l'imprimante :
++         *    sinon pause/snapshot/cancel resteraient bloqués pendant l'attente. */
++        job_t *job = NULL;
++        pq_status_t st = job_queue_pop(p->queue, &job, printer_handoff, p);
++        if (st != PQ_OK) {
++            break; /* PQ_ERR_QUEUE_CLOSED : file fermée et vide, fin normale */
++        }
++
++        /* c) Imprimer. */
++        print_job(p, job);
++
++        /* d) Rendre le job, HORS de tout verrou (transfert de propriété). */
++        p->on_done(job, p->on_done_ctx);
++    }
++
++    PQ_PTHREAD_CHECK(pthread_mutex_lock(&p->lock));
++    p->state = PRINTER_STATE_STOPPED;
++    uint64_t jobs = p->jobs_done;
++    uint64_t pages = p->pages_printed;
++    PQ_PTHREAD_CHECK(pthread_mutex_unlock(&p->lock));
++    LOG_INFO("arrêtée : %" PRIu64 " job(s), %" PRIu64 " page(s)", jobs, pages);
++    return NULL;
++}
++
++/* ========================================================================= */
++/*  API publique                                                              */
++/* ========================================================================= */
++
+ printer_t *printer_create(const printer_config_t *config, job_queue_t *queue, stats_t *stats,
+                           printer_job_done_fn on_done, void *user_data)
+ {
+-    /* TODO: valider, calloc, copier config, mutex_init + cond_init, state = STOPPED. */
+-    PQ_UNUSED(config);
+-    PQ_UNUSED(queue);
+-    PQ_UNUSED(stats);
+-    PQ_UNUSED(on_done);
+-    PQ_UNUSED(user_data);
+-    return NULL;
++    if (config == NULL || queue == NULL || on_done == NULL || config->ms_per_page == 0) {
++        return NULL;
++    }
++    printer_t *p = calloc(1, sizeof *p);
++    if (p == NULL) {
++        LOG_ERROR("printer_create : mémoire insuffisante");
++        return NULL;
++    }
++    p->id = config->id;
++    pq_strlcpy(p->name, sizeof p->name, config->name);
++    p->ms_per_page = config->ms_per_page;
++    p->queue = queue;
++    p->stats = stats;
++    p->on_done = on_done;
++    p->on_done_ctx = user_data;
++    p->state = PRINTER_STATE_STOPPED;
++
++    if (pthread_mutex_init(&p->lock, NULL) != 0) {
++        free(p);
++        return NULL;
++    }
++    if (pthread_cond_init(&p->wake, NULL) != 0) {
++        pthread_mutex_destroy(&p->lock);
++        free(p);
++        return NULL;
++    }
++    return p;
+ }
+ 
+ void printer_destroy(printer_t *printer)
+ {
+-    /* TODO: assert(!thread_started || joint) ; détruire cond + mutex ; free. */
+-    PQ_UNUSED(printer);
++    if (printer == NULL) {
++        return;
++    }
++    if (printer->thread_started) {
++        /* Libérer la structure d'un thread vivant = use-after-free garanti. */
++        PQ_PANIC("printer_destroy : le thread n'a pas été joint");
++    }
++    pthread_cond_destroy(&printer->wake);
++    pthread_mutex_destroy(&printer->lock);
++    free(printer);
+ }
+ 
+ pq_status_t printer_start(printer_t *printer)
+ {
+-    /* TODO: pthread_create(&p->thread, NULL, printer_thread_main, p).
+-     *       Attention : pthread_create renvoie un code d'erreur (pas -1/errno). */
+-    PQ_UNUSED(printer);
+-    return PQ_ERR_NOT_IMPLEMENTED;
++    if (printer == NULL) {
++        return PQ_ERR_INVALID_ARG;
++    }
++    if (printer->thread_started) {
++        return PQ_ERR_INVALID_STATE;
++    }
++    PQ_PTHREAD_CHECK(pthread_mutex_lock(&printer->lock));
++    printer->stop_requested = false;
++    printer->state = printer->paused ? PRINTER_STATE_PAUSED : PRINTER_STATE_IDLE;
++    PQ_PTHREAD_CHECK(pthread_mutex_unlock(&printer->lock));
++
++    /* pthread_create renvoie un code d'erreur (EAGAIN...), pas -1/errno. */
++    int rc = pthread_create(&printer->thread, NULL, printer_thread_main, printer);
++    if (rc != 0) {
++        PQ_PTHREAD_CHECK(pthread_mutex_lock(&printer->lock));
++        printer->state = PRINTER_STATE_STOPPED;
++        PQ_PTHREAD_CHECK(pthread_mutex_unlock(&printer->lock));
++        LOG_ERROR("%s : pthread_create a échoué (code %d)", printer->name, rc);
++        return PQ_ERR_THREAD;
++    }
++    printer->thread_started = true;
++    return PQ_OK;
+ }
+ 
+ void printer_request_stop(printer_t *printer)
+ {
+-    /* TODO: lock ; stop_requested = true ; si current_job : job_request_cancel ? NON :
+-     *       c'est un arrêt, pas une annulation : laisser print_job constater
+-     *       stop_requested et passer le job en FAILED ; signal(wake) ; unlock. */
+-    PQ_UNUSED(printer);
++    if (printer == NULL) {
++        return;
++    }
++    PQ_PTHREAD_CHECK(pthread_mutex_lock(&printer->lock));
++    /* Arrêt, pas annulation : on ne touche pas au flag du job. print_job
++     * constate stop_requested et passe le job en FAILED. */
++    printer->stop_requested = true;
++    PQ_PTHREAD_CHECK(pthread_cond_signal(&printer->wake));
++    PQ_PTHREAD_CHECK(pthread_mutex_unlock(&printer->lock));
+ }
+ 
+ pq_status_t printer_join(printer_t *printer)
+ {
+-    /* TODO: pthread_join ; thread_started = false. */
+-    PQ_UNUSED(printer);
+-    return PQ_ERR_NOT_IMPLEMENTED;
++    if (printer == NULL) {
++        return PQ_ERR_INVALID_ARG;
++    }
++    if (!printer->thread_started) {
++        return PQ_ERR_INVALID_STATE;
++    }
++    int rc = pthread_join(printer->thread, NULL);
++    if (rc != 0) {
++        LOG_ERROR("%s : pthread_join a échoué (code %d)", printer->name, rc);
++        return PQ_ERR_THREAD;
++    }
++    printer->thread_started = false;
++    return PQ_OK;
+ }
+ 
+ pq_status_t printer_pause(printer_t *printer)
+ {
+-    /* TODO: lock ; paused = true ; state = PAUSED ; signal(wake) ; unlock. */
+-    PQ_UNUSED(printer);
+-    return PQ_ERR_NOT_IMPLEMENTED;
++    if (printer == NULL) {
++        return PQ_ERR_INVALID_ARG;
++    }
++    PQ_PTHREAD_CHECK(pthread_mutex_lock(&printer->lock));
++    printer->paused = true;
++    if (printer->state != PRINTER_STATE_STOPPED) {
++        printer->state = PRINTER_STATE_PAUSED;
++    }
++    /* Réveille une attente de page en cours : elle s'interrompt et passe en pause. */
++    PQ_PTHREAD_CHECK(pthread_cond_signal(&printer->wake));
++    PQ_PTHREAD_CHECK(pthread_mutex_unlock(&printer->lock));
++    LOG_INFO("%s mise en pause", printer->name);
++    return PQ_OK;
+ }
+ 
+ pq_status_t printer_resume(printer_t *printer)
+ {
+-    /* TODO: lock ; paused = false ; state = current_job ? PRINTING : IDLE ;
+-     *       signal(wake) ; unlock. */
+-    PQ_UNUSED(printer);
+-    return PQ_ERR_NOT_IMPLEMENTED;
++    if (printer == NULL) {
++        return PQ_ERR_INVALID_ARG;
++    }
++    PQ_PTHREAD_CHECK(pthread_mutex_lock(&printer->lock));
++    printer->paused = false;
++    if (printer->state == PRINTER_STATE_PAUSED) {
++        printer->state =
++            printer->current_job != NULL ? PRINTER_STATE_PRINTING : PRINTER_STATE_IDLE;
++    }
++    PQ_PTHREAD_CHECK(pthread_cond_signal(&printer->wake));
++    PQ_PTHREAD_CHECK(pthread_mutex_unlock(&printer->lock));
++    LOG_INFO("%s reprend", printer->name);
++    return PQ_OK;
+ }
+ 
+ pq_status_t printer_cancel_job(printer_t *printer, job_id_t id)
+ {
+-    /* TODO: lock ; si current_job && current_job->id == id :
+-     *       job_request_cancel + signal(wake) -> PQ_OK ; unlock. */
+-    PQ_UNUSED(printer);
+-    PQ_UNUSED(id);
+-    return PQ_ERR_NOT_IMPLEMENTED;
++    if (printer == NULL) {
++        return PQ_ERR_INVALID_ARG;
++    }
++    pq_status_t status = PQ_ERR_NOT_FOUND;
++    PQ_PTHREAD_CHECK(pthread_mutex_lock(&printer->lock));
++    if (printer->current_job != NULL && printer->current_job->id == id) {
++        /* Flag posé ET signal émis sous le verrou de l'imprimante : le thread
++         * teste le flag sous ce même verrou, aucun réveil ne peut être perdu. */
++        job_request_cancel(printer->current_job);
++        PQ_PTHREAD_CHECK(pthread_cond_signal(&printer->wake));
++        status = PQ_OK;
++    }
++    PQ_PTHREAD_CHECK(pthread_mutex_unlock(&printer->lock));
++    return status;
+ }
+ 
+ void printer_get_snapshot(printer_t *printer, printer_snapshot_t *out)
+ {
+-    /* TODO: copie sous verrou ; job_to_snapshot(current_job) si non NULL. */
+-    PQ_UNUSED(printer);
+-    PQ_UNUSED(out);
++    if (printer == NULL || out == NULL) {
++        return;
++    }
++    PQ_PTHREAD_CHECK(pthread_mutex_lock(&printer->lock));
++    out->id = printer->id;
++    pq_strlcpy(out->name, sizeof out->name, printer->name);
++    out->state = printer->state;
++    out->ms_per_page = printer->ms_per_page;
++    out->has_job = printer->current_job != NULL;
++    if (out->has_job) {
++        /* Les champs mutables du job sont protégés par CE verrou : copie cohérente. */
++        job_to_snapshot(printer->current_job, &out->job);
++    }
++    out->jobs_done = printer->jobs_done;
++    out->pages_printed = printer->pages_printed;
++    PQ_PTHREAD_CHECK(pthread_mutex_unlock(&printer->lock));
+ }
+ 
+ int printer_get_id(const printer_t *printer)
+ {
+-    /* TODO */
+-    PQ_UNUSED(printer);
+-    return -1;
++    return printer != NULL ? printer->id : -1; /* immuable : pas de verrou */
+ }
+ 
+ const char *printer_state_str(printer_state_t state)
+ {
+-    /* TODO: "inactive", "impression", "pause", "arrêtée". */
+-    PQ_UNUSED(state);
++    switch (state) {
++    case PRINTER_STATE_IDLE:
++        return "inactive";
++    case PRINTER_STATE_PRINTING:
++        return "impression";
++    case PRINTER_STATE_PAUSED:
++        return "pause";
++    case PRINTER_STATE_STOPPED:
++        return "arrêtée";
++    }
+     return "?";
+ }
+diff --git a/src/core/stats.c b/src/core/stats.c
+index 3f8bbf3..1644669 100644
+--- a/src/core/stats.c
++++ b/src/core/stats.c
+@@ -1,10 +1,16 @@
+ /**
+  * @file stats.c
+- * @brief Métriques globales (À IMPLÉMENTER).
++ * @brief Métriques globales (phase 3).
+  *
+- * Indications : chaque fonction = lock ; mise à jour ; unlock. Logger sous ce
+- * verrou est permis (log est une feuille) mais inutile : garder les sections
+- * critiques minimales (pas de calcul flottant ni de LOG_* dedans).
++ * Chaque fonction d'enregistrement suit le même schéma : lock, mise à jour de
++ * quelques entiers, unlock. Les sections critiques sont minimales : aucun
++ * calcul flottant, aucun LOG_* sous le verrou. Les moyennes et le débit sont
++ * calculés dans stats_get_snapshot, HORS verrou, sur la copie.
++ *
++ * Pourquoi un mutex et pas des atomiques ? Pris isolément, chaque compteur
++ * pourrait être atomique. Mais la moyenne d'attente = total_wait_ms / jobs_started
++ * n'a de sens que si les deux valeurs sont lues au même instant : il faut une
++ * section critique qui couvre les deux.
+  */
+ #include "core/stats.h"
+ 
+@@ -12,61 +18,147 @@
+ #include <stdlib.h>
+ #include <string.h>
+ 
++#include "util/log.h"
+ #include "util/time_utils.h"
+ 
+ struct stats {
+-    pthread_mutex_t lock;  /**< Protège `data` et `jobs_started`. */
+-    stats_snapshot_t data; /**< Compteurs bruts (moyennes calculées au snapshot). */
+-    uint64_t jobs_started; /**< Jobs dont l'impression a commencé (dénominateur des moyennes). */
++    pthread_mutex_t lock;   /**< Protège `data` et `jobs_started`. */
++    stats_snapshot_t data;  /**< Compteurs bruts (moyennes calculées au snapshot). */
++    uint64_t jobs_started;  /**< Jobs dont l'impression a commencé (dénominateur des moyennes). */
+     uint64_t started_at_ms; /**< time_now_ms() à la création. Immuable. */
+ };
+ 
+ stats_t *stats_create(void)
+ {
+-    /* TODO: calloc, mutex_init, started_at_ms = time_now_ms(). */
+-    return NULL;
++    stats_t *stats = calloc(1, sizeof *stats);
++    if (stats == NULL) {
++        LOG_ERROR("stats_create : mémoire insuffisante");
++        return NULL;
++    }
++    if (pthread_mutex_init(&stats->lock, NULL) != 0) {
++        LOG_ERROR("stats_create : échec de pthread_mutex_init");
++        free(stats);
++        return NULL;
++    }
++    stats->started_at_ms = time_now_ms();
++    return stats;
+ }
+ 
+ void stats_destroy(stats_t *stats)
+ {
+-    /* TODO */
+-    PQ_UNUSED(stats);
++    if (stats == NULL) {
++        return;
++    }
++    pthread_mutex_destroy(&stats->lock);
++    free(stats);
+ }
+ 
+ void stats_record_submitted(stats_t *stats, size_t queue_size_after)
+ {
+-    /* TODO: jobs_submitted++, queue_peak = max(queue_peak, queue_size_after). */
+-    PQ_UNUSED(stats);
+-    PQ_UNUSED(queue_size_after);
++    if (stats == NULL) {
++        return;
++    }
++    PQ_PTHREAD_CHECK(pthread_mutex_lock(&stats->lock));
++    stats->data.jobs_submitted++;
++    if (queue_size_after > stats->data.queue_peak) {
++        stats->data.queue_peak = queue_size_after;
++    }
++    PQ_PTHREAD_CHECK(pthread_mutex_unlock(&stats->lock));
+ }
+ 
+ void stats_record_rejected(stats_t *stats)
+ {
+-    /* TODO */
+-    PQ_UNUSED(stats);
++    if (stats == NULL) {
++        return;
++    }
++    PQ_PTHREAD_CHECK(pthread_mutex_lock(&stats->lock));
++    stats->data.jobs_rejected++;
++    PQ_PTHREAD_CHECK(pthread_mutex_unlock(&stats->lock));
+ }
+ 
+ void stats_record_page(stats_t *stats)
+ {
+-    /* TODO */
+-    PQ_UNUSED(stats);
++    if (stats == NULL) {
++        return;
++    }
++    PQ_PTHREAD_CHECK(pthread_mutex_lock(&stats->lock));
++    stats->data.pages_printed++;
++    PQ_PTHREAD_CHECK(pthread_mutex_unlock(&stats->lock));
+ }
+ 
+ void stats_record_finished(stats_t *stats, const job_snapshot_t *job)
+ {
+-    /* TODO: selon job->state : completed / cancelled / failed.
+-     *       Si started_at_ms != 0 : jobs_started++, attente = started - enqueued,
+-     *       impression = finished - started ; cumuls + max. */
+-    PQ_UNUSED(stats);
+-    PQ_UNUSED(job);
++    if (stats == NULL || job == NULL) {
++        return;
++    }
++    /* Durées calculées AVANT de prendre le verrou : la section critique ne
++     * contient que des additions et des comparaisons. */
++    bool started = job->started_at_ms != 0;
++    uint64_t wait_ms = 0;
++    uint64_t print_ms = 0;
++    if (started) {
++        if (job->enqueued_at_ms != 0 && job->started_at_ms > job->enqueued_at_ms) {
++            wait_ms = job->started_at_ms - job->enqueued_at_ms;
++        }
++        if (job->finished_at_ms > job->started_at_ms) {
++            print_ms = job->finished_at_ms - job->started_at_ms;
++        }
++    }
++
++    PQ_PTHREAD_CHECK(pthread_mutex_lock(&stats->lock));
++    switch (job->state) {
++    case JOB_STATE_DONE:
++        stats->data.jobs_completed++;
++        break;
++    case JOB_STATE_CANCELLED:
++        stats->data.jobs_cancelled++;
++        break;
++    case JOB_STATE_FAILED:
++        stats->data.jobs_failed++;
++        break;
++    case JOB_STATE_CREATED:
++    case JOB_STATE_QUEUED:
++    case JOB_STATE_PRINTING:
++        break; /* pas terminal : appel erroné, ignoré (signalé après le unlock) */
++    }
++    if (started) {
++        /* Un job annulé EN FILE n'a jamais démarré : il ne compte pas dans
++         * les moyennes d'attente et d'impression. */
++        stats->jobs_started++;
++        stats->data.total_wait_ms += wait_ms;
++        stats->data.total_print_ms += print_ms;
++        if (wait_ms > stats->data.max_wait_ms) {
++            stats->data.max_wait_ms = wait_ms;
++        }
++    }
++    PQ_PTHREAD_CHECK(pthread_mutex_unlock(&stats->lock));
++
++    if (!job_state_is_terminal(job->state)) {
++        LOG_WARN("stats_record_finished appelé sur le job #%llu dans l'état '%s'",
++                 (unsigned long long)job->id, job_state_str(job->state));
++    }
+ }
+ 
+ void stats_get_snapshot(stats_t *stats, stats_snapshot_t *out)
+ {
+-    /* TODO: copie sous verrou, puis calcul des moyennes et du débit
+-     *       (jobs_completed / (uptime en minutes)), hors verrou si possible. */
+-    PQ_UNUSED(stats);
+-    if (out != NULL) {
++    if (out == NULL) {
++        return;
++    }
++    if (stats == NULL) {
+         memset(out, 0, sizeof *out);
++        return;
+     }
++
++    PQ_PTHREAD_CHECK(pthread_mutex_lock(&stats->lock));
++    *out = stats->data;
++    uint64_t started = stats->jobs_started;
++    PQ_PTHREAD_CHECK(pthread_mutex_unlock(&stats->lock));
++
++    /* Calculs dérivés hors verrou, sur la copie cohérente. */
++    out->uptime_ms = time_now_ms() - stats->started_at_ms; /* started_at_ms : immuable */
++    out->avg_wait_ms = started > 0 ? (double)out->total_wait_ms / (double)started : 0.0;
++    out->avg_print_ms = started > 0 ? (double)out->total_print_ms / (double)started : 0.0;
++    out->jobs_per_minute =
++        out->uptime_ms > 0 ? (double)out->jobs_completed * 60000.0 / (double)out->uptime_ms : 0.0;
++    /* jobs_promoted est rempli par server_get_snapshot (la file ne connaît pas les stats). */
+ }
+diff --git a/tests/test_workers.c b/tests/test_workers.c
+new file mode 100644
+index 0000000..cce76ee
+--- /dev/null
++++ b/tests/test_workers.c
+@@ -0,0 +1,543 @@
++/**
++ * @file test_workers.c
++ * @brief Spécification exécutable de la phase 3 : stats, imprimante, client.
++ *
++ * Ces tests n'utilisent PAS server.c : l'imprimante est branchée sur une vraie
++ * file et sur un collecteur de jobs terminés ; le client sur une fausse
++ * fonction de soumission. On valide ainsi chaque module isolément.
++ */
++#include <pthread.h>
++#include <stdlib.h>
++#include <string.h>
++
++#include "core/client.h"
++#include "core/job.h"
++#include "core/job_queue.h"
++#include "core/printer.h"
++#include "core/stats.h"
++#include "minitest.h"
++#include "util/log.h"
++#include "util/time_utils.h"
++
++/* ========================================================================= */
++/*  Stats                                                                     */
++/* ========================================================================= */
++
++static void test_stats_counts_and_averages(void)
++{
++    stats_t *st = stats_create();
++    MT_ASSERT(st != NULL);
++    stats_record_submitted(st, 1);
++    stats_record_submitted(st, 3);
++    stats_record_submitted(st, 2);
++    stats_record_rejected(st);
++    stats_record_page(st);
++    stats_record_page(st);
++
++    job_snapshot_t done = {.id = 1, .state = JOB_STATE_DONE, .enqueued_at_ms = 100,
++                           .started_at_ms = 300, .finished_at_ms = 700};
++    job_snapshot_t cancelled_in_queue = {.id = 2, .state = JOB_STATE_CANCELLED,
++                                         .enqueued_at_ms = 100, .finished_at_ms = 150};
++    stats_record_finished(st, &done);
++    stats_record_finished(st, &cancelled_in_queue);
++
++    stats_snapshot_t s;
++    stats_get_snapshot(st, &s);
++    stats_destroy(st);
++
++    MT_ASSERT_EQ_INT(s.jobs_submitted, 3);
++    MT_ASSERT_EQ_INT(s.jobs_rejected, 1);
++    MT_ASSERT_EQ_INT(s.pages_printed, 2);
++    MT_ASSERT_EQ_INT(s.queue_peak, 3);
++    MT_ASSERT_EQ_INT(s.jobs_completed, 1);
++    MT_ASSERT_EQ_INT(s.jobs_cancelled, 1);
++    MT_ASSERT_EQ_INT(s.max_wait_ms, 200);
++    /* Le job annulé en file n'a jamais démarré : hors des moyennes. */
++    MT_ASSERT(s.avg_wait_ms > 199.9 && s.avg_wait_ms < 200.1);
++    MT_ASSERT(s.avg_print_ms > 399.9 && s.avg_print_ms < 400.1);
++}
++
++/* ========================================================================= */
++/*  Imprimante                                                                */
++/* ========================================================================= */
++
++/** Collecte thread-safe des jobs rendus par l'imprimante (callback on_done). */
++typedef struct collector {
++    pthread_mutex_t lock;
++    job_snapshot_t done[64];
++    size_t count;
++} collector_t;
++
++static void collector_init(collector_t *c)
++{
++    memset(c, 0, sizeof *c);
++    pthread_mutex_init(&c->lock, NULL);
++}
++
++static void collector_destroy(collector_t *c)
++{
++    pthread_mutex_destroy(&c->lock);
++}
++
++/* Appelé par le thread imprimante, hors de tout verrou, avec la propriété du job. */
++static void collect_job(job_t *job, void *user_data)
++{
++    collector_t *c = user_data;
++    pthread_mutex_lock(&c->lock);
++    if (c->count < PQ_ARRAY_LEN(c->done)) {
++        job_to_snapshot(job, &c->done[c->count]);
++    }
++    c->count++;
++    pthread_mutex_unlock(&c->lock);
++    job_destroy(job);
++}
++
++static size_t collector_count(collector_t *c)
++{
++    pthread_mutex_lock(&c->lock);
++    size_t n = c->count;
++    pthread_mutex_unlock(&c->lock);
++    return n;
++}
++
++/** Attend (en sondant) que `n` jobs aient été rendus. */
++static bool collector_wait(collector_t *c, size_t n, uint32_t timeout_ms)
++{
++    uint64_t end = time_now_ms() + timeout_ms;
++    while (collector_count(c) < n) {
++        if (time_now_ms() > end) {
++            return false;
++        }
++        time_sleep_ms(5);
++    }
++    return true;
++}
++
++typedef struct printer_fixture {
++    job_queue_t *queue;
++    stats_t *stats;
++    printer_t *printer;
++    collector_t col;
++} printer_fixture_t;
++
++static bool fixture_setup(printer_fixture_t *f, uint32_t ms_per_page)
++{
++    memset(f, 0, sizeof *f);
++    collector_init(&f->col);
++    job_queue_config_t qc = {.capacity = 16};
++    f->queue = job_queue_create(&qc);
++    f->stats = stats_create();
++    printer_config_t pc = {.id = 0, .name = "printer-test", .ms_per_page = ms_per_page};
++    f->printer = printer_create(&pc, f->queue, f->stats, collect_job, &f->col);
++    return f->queue != NULL && f->stats != NULL && f->printer != NULL;
++}
++
++/** Arrêt propre quel que soit l'état : fermer la file réveille le pop, puis join. */
++static void fixture_teardown(printer_fixture_t *f)
++{
++    if (f->queue != NULL) {
++        job_queue_close(f->queue);
++    }
++    if (f->printer != NULL) {
++        printer_request_stop(f->printer);
++        printer_join(f->printer);
++        printer_destroy(f->printer);
++    }
++    job_queue_destroy(f->queue);
++    stats_destroy(f->stats);
++    collector_destroy(&f->col);
++}
++
++static job_id_t push_job(job_queue_t *q, uint32_t pages, job_priority_t prio)
++{
++    job_t *job = job_create("test", "doc", pages, prio);
++    if (job == NULL) {
++        return JOB_ID_INVALID;
++    }
++    job_id_t id = job->id;
++    if (job_queue_push(q, job, 0) != PQ_OK) {
++        job_destroy(job);
++        return JOB_ID_INVALID;
++    }
++    return id;
++}
++
++static void test_printer_prints_in_priority_order(void)
++{
++    printer_fixture_t f;
++    bool ok = fixture_setup(&f, 2);
++    job_id_t low = push_job(f.queue, 2, JOB_PRIORITY_LOW);
++    job_id_t norm = push_job(f.queue, 2, JOB_PRIORITY_NORMAL);
++    job_id_t high = push_job(f.queue, 2, JOB_PRIORITY_HIGH);
++    pq_status_t st = ok ? printer_start(f.printer) : PQ_ERR_INVALID_STATE;
++    bool all_done = st == PQ_OK && collector_wait(&f.col, 3, 3000);
++    fixture_teardown(&f);
++
++    MT_ASSERT(ok);
++    MT_ASSERT_STATUS(st, PQ_OK);
++    MT_ASSERT(all_done);
++    MT_ASSERT_EQ_INT(f.col.done[0].id, high);
++    MT_ASSERT_EQ_INT(f.col.done[1].id, norm);
++    MT_ASSERT_EQ_INT(f.col.done[2].id, low);
++    for (int i = 0; i < 3; ++i) {
++        MT_ASSERT_EQ_INT(f.col.done[i].state, JOB_STATE_DONE);
++        MT_ASSERT_EQ_INT(f.col.done[i].pages_printed, 2);
++        MT_ASSERT_EQ_INT(f.col.done[i].printer_id, 0);
++        MT_ASSERT(f.col.done[i].started_at_ms != 0);
++    }
++}
++
++static void test_printer_cancel_during_print(void)
++{
++    printer_fixture_t f;
++    bool ok = fixture_setup(&f, 10);
++    job_id_t id = push_job(f.queue, 200, JOB_PRIORITY_NORMAL);
++    pq_status_t st = ok ? printer_start(f.printer) : PQ_ERR_INVALID_STATE;
++    time_sleep_ms(80);
++    pq_status_t unknown = ok ? printer_cancel_job(f.printer, 999999) : PQ_OK;
++    uint64_t t0 = time_now_ms();
++    pq_status_t cancel = ok ? printer_cancel_job(f.printer, id) : PQ_ERR_INVALID_STATE;
++    bool done = collector_wait(&f.col, 1, 2000);
++    uint64_t dt = time_now_ms() - t0;
++    fixture_teardown(&f);
++
++    MT_ASSERT(ok);
++    MT_ASSERT_STATUS(st, PQ_OK);
++    MT_ASSERT_STATUS(unknown, PQ_ERR_NOT_FOUND);
++    MT_ASSERT_STATUS(cancel, PQ_OK);
++    MT_ASSERT(done);
++    MT_ASSERT(dt < 300); /* attente interruptible : pas besoin de finir la page */
++    MT_ASSERT_EQ_INT(f.col.done[0].state, JOB_STATE_CANCELLED);
++    MT_ASSERT(f.col.done[0].pages_printed > 0 && f.col.done[0].pages_printed < 200);
++}
++
++static void test_printer_pause_freezes_progress(void)
++{
++    printer_fixture_t f;
++    bool ok = fixture_setup(&f, 10);
++    push_job(f.queue, 8, JOB_PRIORITY_NORMAL);
++    pq_status_t st = ok ? printer_start(f.printer) : PQ_ERR_INVALID_STATE;
++    time_sleep_ms(35);
++
++    printer_snapshot_t s1 = {0}, s2 = {0}, s3 = {0};
++    if (ok) {
++        printer_pause(f.printer);
++        time_sleep_ms(30); /* laisse la page interrompue se figer */
++        printer_get_snapshot(f.printer, &s1);
++        time_sleep_ms(100);
++        printer_get_snapshot(f.printer, &s2);
++        printer_resume(f.printer);
++    }
++    bool done = collector_wait(&f.col, 1, 3000);
++    if (ok) {
++        printer_get_snapshot(f.printer, &s3);
++    }
++    fixture_teardown(&f);
++
++    MT_ASSERT(ok);
++    MT_ASSERT_STATUS(st, PQ_OK);
++    MT_ASSERT_EQ_INT(s1.state, PRINTER_STATE_PAUSED);
++    MT_ASSERT(s1.has_job);
++    MT_ASSERT_EQ_INT(s2.job.pages_printed, s1.job.pages_printed); /* aucune progression */
++    MT_ASSERT(done);
++    MT_ASSERT_EQ_INT(f.col.done[0].state, JOB_STATE_DONE);
++    MT_ASSERT_EQ_INT(f.col.done[0].pages_printed, 8);
++    MT_ASSERT_EQ_INT(s3.jobs_done, 1);
++    MT_ASSERT_EQ_INT(s3.pages_printed, 8);
++}
++
++static void test_printer_stop_fails_current_job(void)
++{
++    printer_fixture_t f;
++    bool ok = fixture_setup(&f, 10);
++    push_job(f.queue, 1000, JOB_PRIORITY_NORMAL);
++    pq_status_t st = ok ? printer_start(f.printer) : PQ_ERR_INVALID_STATE;
++    time_sleep_ms(50);
++    uint64_t t0 = time_now_ms();
++    if (ok) {
++        printer_request_stop(f.printer);
++    }
++    bool done = collector_wait(&f.col, 1, 2000);
++    uint64_t dt = time_now_ms() - t0;
++    printer_snapshot_t snap = {0};
++    if (ok) {
++        job_queue_close(f.queue);
++        printer_join(f.printer);
++        printer_get_snapshot(f.printer, &snap);
++    }
++    fixture_teardown(&f);
++
++    MT_ASSERT(ok);
++    MT_ASSERT_STATUS(st, PQ_OK);
++    MT_ASSERT(done);
++    MT_ASSERT(dt < 300);
++    MT_ASSERT_EQ_INT(f.col.done[0].state, JOB_STATE_FAILED);
++    MT_ASSERT_EQ_INT(snap.state, PRINTER_STATE_STOPPED);
++    MT_ASSERT(!snap.has_job);
++}
++
++static void test_printer_exits_when_queue_closed(void)
++{
++    printer_fixture_t f;
++    bool ok = fixture_setup(&f, 1);
++    pq_status_t st = ok ? printer_start(f.printer) : PQ_ERR_INVALID_STATE;
++    time_sleep_ms(20); /* l'imprimante est bloquée dans pop, file vide */
++    uint64_t t0 = time_now_ms();
++    pq_status_t join = PQ_ERR_INVALID_STATE;
++    if (ok) {
++        job_queue_close(f.queue);
++        join = printer_join(f.printer); /* bloquerait si close n'avait pas de broadcast */
++    }
++    uint64_t dt = time_now_ms() - t0;
++    fixture_teardown(&f);
++
++    MT_ASSERT(ok);
++    MT_ASSERT_STATUS(st, PQ_OK);
++    MT_ASSERT_STATUS(join, PQ_OK);
++    MT_ASSERT(dt < 300);
++}
++
++/* ========================================================================= */
++/*  Client                                                                    */
++/* ========================================================================= */
++
++/** Fausse fonction de soumission : compte et vérifie, sans serveur. */
++typedef struct fake_server {
++    pthread_mutex_t lock;
++    pq_status_t answer; /**< Ce que renvoie submit. */
++    uint32_t calls;
++    uint32_t bad_args;
++    uint32_t by_priority[JOB_PRIORITY_COUNT];
++    uint32_t min_pages, max_pages;
++} fake_server_t;
++
++static pq_status_t fake_submit(void *ctx, const char *owner, const char *title, uint32_t pages,
++                               job_priority_t priority, job_id_t *out_id)
++{
++    fake_server_t *s = ctx;
++    pthread_mutex_lock(&s->lock);
++    s->calls++;
++    if (owner == NULL || title == NULL || pages < s->min_pages || pages > s->max_pages ||
++        (int)priority < 0 || (int)priority >= (int)JOB_PRIORITY_COUNT) {
++        s->bad_args++;
++    } else {
++        s->by_priority[priority]++;
++    }
++    pq_status_t answer = s->answer;
++    pthread_mutex_unlock(&s->lock);
++    if (out_id != NULL) {
++        *out_id = 42;
++    }
++    return answer;
++}
++
++static client_config_t client_cfg(uint32_t jobs, uint32_t min_delay, uint32_t max_delay)
++{
++    client_config_t cfg = {
++        .id = 0,
++        .name = "alice",
++        .job_count = jobs,
++        .min_delay_ms = min_delay,
++        .max_delay_ms = max_delay,
++        .min_pages = 1,
++        .max_pages = 20,
++        .high_priority_pct = 20,
++        .low_priority_pct = 30,
++        .seed = 1234,
++    };
++    return cfg;
++}
++
++static void fake_init(fake_server_t *s, pq_status_t answer)
++{
++    memset(s, 0, sizeof *s);
++    pthread_mutex_init(&s->lock, NULL);
++    s->answer = answer;
++    s->min_pages = 1;
++    s->max_pages = 20;
++}
++
++static void test_client_rejects_invalid_config(void)
++{
++    fake_server_t s;
++    fake_init(&s, PQ_OK);
++    client_config_t cfg = client_cfg(1, 10, 5); /* min_delay > max_delay */
++    MT_ASSERT(client_create(&cfg, fake_submit, &s) == NULL);
++    cfg = client_cfg(1, 0, 0);
++    MT_ASSERT(client_create(&cfg, NULL, &s) == NULL);
++    cfg.high_priority_pct = 80;
++    cfg.low_priority_pct = 30;
++    MT_ASSERT(client_create(&cfg, fake_submit, &s) == NULL);
++    pthread_mutex_destroy(&s.lock);
++}
++
++static void test_client_submits_exact_count(void)
++{
++    fake_server_t s;
++    fake_init(&s, PQ_OK);
++    client_config_t cfg = client_cfg(200, 0, 0); /* délai nul : le timer Windows (~15 ms) ralentirait */
++    client_t *c = client_create(&cfg, fake_submit, &s);
++    MT_ASSERT(c != NULL);
++    MT_ASSERT_STATUS(client_start(c), PQ_OK);
++    MT_ASSERT_STATUS(client_join(c), PQ_OK);
++    client_snapshot_t snap;
++    client_get_snapshot(c, &snap);
++    client_destroy(c);
++    pthread_mutex_destroy(&s.lock);
++
++    MT_ASSERT_EQ_INT(s.calls, 200);
++    MT_ASSERT_EQ_INT(s.bad_args, 0);
++    MT_ASSERT_EQ_INT(snap.submitted, 200);
++    MT_ASSERT_EQ_INT(snap.rejected, 0);
++    MT_ASSERT(!snap.running);
++    MT_ASSERT_EQ_STR(snap.name, "alice");
++    /* 20 % / 30 % / 50 % : sur 200 tirages, chaque classe est forcément représentée. */
++    MT_ASSERT(s.by_priority[JOB_PRIORITY_HIGH] > 0);
++    MT_ASSERT(s.by_priority[JOB_PRIORITY_NORMAL] > 0);
++    MT_ASSERT(s.by_priority[JOB_PRIORITY_LOW] > 0);
++}
++
++static void test_client_stop_interrupts_wait(void)
++{
++    fake_server_t s;
++    fake_init(&s, PQ_OK);
++    client_config_t cfg = client_cfg(0, 10000, 10000); /* infini, 10 s entre deux jobs */
++    client_t *c = client_create(&cfg, fake_submit, &s);
++    MT_ASSERT(c != NULL);
++    MT_ASSERT_STATUS(client_start(c), PQ_OK);
++    MT_ASSERT(client_is_running(c)); /* vrai dès le retour de start */
++    time_sleep_ms(30);
++    uint64_t t0 = time_now_ms();
++    client_request_stop(c);
++    client_join(c);
++    uint64_t dt = time_now_ms() - t0;
++    bool running = client_is_running(c);
++    client_destroy(c);
++    pthread_mutex_destroy(&s.lock);
++
++    MT_ASSERT(dt < 300); /* le délai de 10 s a bien été interrompu */
++    MT_ASSERT_EQ_INT(s.calls, 0);
++    MT_ASSERT(!running);
++}
++
++static void test_client_stops_when_server_closes(void)
++{
++    fake_server_t s;
++    fake_init(&s, PQ_ERR_QUEUE_CLOSED);
++    client_config_t cfg = client_cfg(0, 0, 0); /* infini : seul CLOSED peut l'arrêter */
++    client_t *c = client_create(&cfg, fake_submit, &s);
++    MT_ASSERT(c != NULL);
++    MT_ASSERT_STATUS(client_start(c), PQ_OK);
++    MT_ASSERT_STATUS(client_join(c), PQ_OK);
++    client_snapshot_t snap;
++    client_get_snapshot(c, &snap);
++    client_destroy(c);
++    pthread_mutex_destroy(&s.lock);
++
++    MT_ASSERT_EQ_INT(s.calls, 1);
++    MT_ASSERT_EQ_INT(snap.rejected, 1);
++    MT_ASSERT_EQ_INT(snap.submitted, 0);
++}
++
++/* ========================================================================= */
++/*  Intégration file + imprimantes + clients (sans server.c)                  */
++/* ========================================================================= */
++
++typedef struct queue_ctx {
++    job_queue_t *queue;
++} queue_ctx_t;
++
++/** Vraie soumission dans une vraie file, avec attente illimitée (backpressure). */
++static pq_status_t queue_submit(void *ctx, const char *owner, const char *title, uint32_t pages,
++                                job_priority_t priority, job_id_t *out_id)
++{
++    queue_ctx_t *qc = ctx;
++    job_t *job = job_create(owner, title, pages, priority);
++    if (job == NULL) {
++        return PQ_ERR_NO_MEMORY;
++    }
++    if (out_id != NULL) {
++        *out_id = job->id; /* lu AVANT le push : après, le job ne nous appartient plus */
++    }
++    pq_status_t st = job_queue_push(qc->queue, job, PQ_WAIT_FOREVER);
++    if (st != PQ_OK) {
++        job_destroy(job);
++    }
++    return st;
++}
++
++static void test_clients_and_printers_together(void)
++{
++    enum { CLIENTS = 4, PRINTERS = 3, JOBS = 10 };
++    job_queue_config_t qcfg = {.capacity = 3};
++    job_queue_t *q = job_queue_create(&qcfg);
++    stats_t *stats = stats_create();
++    MT_ASSERT(q != NULL && stats != NULL);
++    queue_ctx_t qctx = {.queue = q};
++
++    collector_t col;
++    collector_init(&col);
++    printer_t *printers[PRINTERS];
++    client_t *clients[CLIENTS];
++    for (int i = 0; i < PRINTERS; ++i) {
++        printer_config_t pc = {.id = i, .ms_per_page = 1};
++        snprintf(pc.name, sizeof pc.name, "printer-%d", i + 1);
++        printers[i] = printer_create(&pc, q, stats, collect_job, &col);
++        MT_ASSERT(printers[i] != NULL);
++        MT_ASSERT_STATUS(printer_start(printers[i]), PQ_OK);
++    }
++    for (int i = 0; i < CLIENTS; ++i) {
++        client_config_t cc = client_cfg(JOBS, 0, 2);
++        cc.id = i;
++        cc.max_pages = 3;
++        cc.seed = (uint64_t)i + 1;
++        snprintf(cc.name, sizeof cc.name, "user-%d", i + 1);
++        clients[i] = client_create(&cc, queue_submit, &qctx);
++        MT_ASSERT(clients[i] != NULL);
++        MT_ASSERT_STATUS(client_start(clients[i]), PQ_OK);
++    }
++
++    /* Ordre d'arrêt DRAIN : producteurs d'abord, puis fermeture, puis consommateurs. */
++    for (int i = 0; i < CLIENTS; ++i) {
++        client_join(clients[i]);
++        client_destroy(clients[i]);
++    }
++    job_queue_close(q);
++    for (int i = 0; i < PRINTERS; ++i) {
++        printer_join(printers[i]);
++        printer_destroy(printers[i]);
++    }
++    stats_snapshot_t s;
++    stats_get_snapshot(stats, &s);
++    size_t done = collector_count(&col);
++    job_queue_destroy(q);
++    stats_destroy(stats);
++    collector_destroy(&col);
++
++    MT_ASSERT_EQ_INT(done, CLIENTS * JOBS);
++    MT_ASSERT(s.pages_printed >= (uint64_t)CLIENTS * JOBS); /* au moins 1 page par job */
++}
++
++/* ========================================================================= */
++
++int main(void)
++{
++    log_init(LOG_LEVEL_WARN);
++    log_set_thread_name("test");
++
++    MT_SUITE("phase 3 : stats, imprimante, client");
++    MT_RUN(test_stats_counts_and_averages);
++    MT_RUN(test_printer_prints_in_priority_order);
++    MT_RUN(test_printer_cancel_during_print);
++    MT_RUN(test_printer_pause_freezes_progress);
++    MT_RUN(test_printer_stop_fails_current_job);
++    MT_RUN(test_printer_exits_when_queue_closed);
++    MT_RUN(test_client_rejects_invalid_config);
++    MT_RUN(test_client_submits_exact_count);
++    MT_RUN(test_client_stop_interrupts_wait);
++    MT_RUN(test_client_stops_when_server_closes);
++    MT_RUN(test_clients_and_printers_together);
++
++    log_shutdown();
++    return MT_SUMMARY();
++}

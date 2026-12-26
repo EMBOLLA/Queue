@@ -150,6 +150,25 @@ pq_status_t server_pause_printer(print_server_t *server, size_t index);
 /** @brief Reprend l'imprimante d'indice `index`. */
 pq_status_t server_resume_printer(print_server_t *server, size_t index);
 
+/**
+ * @brief Ajoute une imprimante À CHAUD : crée et lance un nouveau thread consommateur.
+ *
+ * La nouvelle imprimante sert aussitôt la même file que les autres. Appelable
+ * depuis n'importe quel thread, GUI comprise (aucune attente longue).
+ *
+ * Concurrence : le thread est lancé ET l'imprimante publiée dans la même
+ * section critique de la file. Le nouveau thread ne peut donc pas prendre un
+ * job avant d'être visible de server_cancel_job (invariant du handoff).
+ * Il n'y a pas de suppression : le tableau ne fait que grandir, un indice
+ * obtenu reste valable jusqu'à server_destroy.
+ *
+ * @param ms_per_page durée d'une page (0 = vitesse de base de la configuration).
+ * @param out_index   reçoit l'indice de la nouvelle imprimante (peut être NULL).
+ * @return PQ_OK, PQ_ERR_INVALID_STATE (serveur pas RUNNING),
+ *         PQ_ERR_LIMIT_REACHED (déjà PQ_MAX_PRINTERS), PQ_ERR_NO_MEMORY, PQ_ERR_THREAD.
+ */
+pq_status_t server_add_printer(print_server_t *server, uint32_t ms_per_page, size_t *out_index);
+
 /** @brief Alloue un snapshot (calloc) réutilisable. NULL si mémoire insuffisante. */
 server_snapshot_t *server_snapshot_alloc(void);
 

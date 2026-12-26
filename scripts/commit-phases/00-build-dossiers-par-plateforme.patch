@@ -1,0 +1,145 @@
+diff --git a/Makefile b/Makefile
+index d09a8e9..56a0a01 100644
+--- a/Makefile
++++ b/Makefile
+@@ -28,8 +28,6 @@ BUILD      ?= debug
+ SRC_DIR    := src
+ TEST_DIR   := tests
+ BUILD_ROOT := build
+-OUT_DIR    := $(BUILD_ROOT)/$(BUILD)
+-OBJ_DIR    := $(OUT_DIR)/obj
+ 
+ # -----------------------------------------------------------------------------
+ #  Détection de la plateforme
+@@ -46,6 +44,12 @@ else
+   EXE      :=
+ endif
+ 
++# Un dossier de build PAR PLATEFORME : Windows et WSL partagent le même dossier
++# source (/mnt/c/...). Sans cette séparation, make sous WSL trouve des .o Windows
++# « à jour » et tente de les lier dans un binaire Linux.
++OUT_DIR    := $(BUILD_ROOT)/$(PLATFORM)/$(BUILD)
++OBJ_DIR    := $(OUT_DIR)/obj
++
+ # `cc` n'existe pas toujours sous MSYS2 : on force gcc sauf si l'utilisateur
+ # a explicitement fourni CC (ligne de commande ou environnement).
+ ifeq ($(origin CC),default)
+@@ -133,6 +137,10 @@ STRESS_BIN := $(OUT_DIR)/tests/test_stress$(EXE)
+ $(GUI_OBJS):  EXTRA_CFLAGS := $(GTK_CFLAGS)
+ $(TEST_OBJS): EXTRA_CFLAGS := -I$(TEST_DIR)
+ 
++# Prérequis « order-only » : on vérifie GTK avant de compiler le moindre fichier
++# GUI, sans pour autant forcer leur recompilation à chaque build.
++$(GUI_OBJS): | check-gtk
++
+ ifeq ($(V),1)
+   Q :=
+ else
+@@ -194,13 +202,31 @@ else
+ 	valgrind --tool=helgrind --error-exitcode=1 ./$(STRESS_BIN)
+ endif
+ 
++# Vérifie que pkg-config sait réellement fournir les flags de GTK4, et affiche
++# SA raison en cas d'échec. « GTK installé » ne suffit pas : il faut les headers
++# (paquet -dev) ET un pkg-config qui accepte toute la chaîne de dépendances.
++ifeq ($(PLATFORM),windows)
++  GTK_HINT := echo "  MSYS2 : un paquet manque ou n'est pas à la bonne version (mise à jour partielle)."; \
++              echo "          Dans le terminal MSYS2 UCRT64 : pacman -Syu  (relancer s'il le demande),"; \
++              echo "          puis : pacman -S --needed mingw-w64-ucrt-x86_64-gtk4 mingw-w64-ucrt-x86_64-pkgconf";
++else
++  GTK_HINT := echo "  Debian / Ubuntu / Kali : sudo apt install build-essential pkg-config libgtk-4-dev"; \
++              echo "  (libgtk-4-1 ou libgtk-3-0 seuls ne suffisent pas : il faut le paquet -dev)";
++endif
++
+ check-gtk:
+-# 	@if [ -z "$(GTK_LIBS)" ]; then \
+-# 	    echo "ERREUR : '$(PKG_CONFIG) $(GTK_PKG)' introuvable."; \
+-# 	    echo "  MSYS2  : pacman -S mingw-w64-ucrt-x86_64-gtk4"; \
+-# 	    echo "  Debian : sudo apt install libgtk-4-dev"; \
+-# 	    exit 1; \
+-# 	fi
++	@if ! command -v $(PKG_CONFIG) >/dev/null 2>&1; then \
++	    echo "ERREUR : '$(PKG_CONFIG)' est introuvable, impossible de localiser GTK4."; \
++	    $(GTK_HINT) \
++	    exit 1; \
++	fi; \
++	if ! $(PKG_CONFIG) --exists --print-errors $(GTK_PKG); then \
++	    echo ""; \
++	    echo "ERREUR : pkg-config ne peut pas fournir les flags de $(GTK_PKG) (raison ci-dessus)."; \
++	    $(GTK_HINT) \
++	    echo "  Astuce : 'make core' et 'make test' fonctionnent sans GTK."; \
++	    exit 1; \
++	fi
+ 
+ # -----------------------------------------------------------------------------
+ #  Règles de construction
+@@ -271,4 +297,5 @@ help:
+ 	@echo "  compile-flags génère compile_flags.txt pour clangd"
+ 	@echo "  format        clang-format sur tout le code"
+ 	@echo "  info          plateforme / compilateur / GTK détectés"
+-	@echo "  clean         supprime build/"
++	@echo "  check-gtk     diagnostique l'installation de GTK4"
++	@echo "  clean         supprime build/ (toutes plateformes)"
+diff --git a/docs/BUILD.md b/docs/BUILD.md
+index 41a2f93..ca53ce5 100644
+--- a/docs/BUILD.md
++++ b/docs/BUILD.md
+@@ -22,12 +22,17 @@
+ 
+ | Symptôme | Cause | Solution |
+ |---|---|---|
++| `gtk/gtk.h: No such file or directory` alors que GTK est installé | Mise à jour MSYS2 **partielle** : `gtk4` est plus récent que `glib2` / `pango`, donc `pkg-config gtk4` refuse de répondre (`make check-gtk` affiche la raison) | Terminal UCRT64 : `pacman -Syu` (le relancer s'il le demande) |
+ | `Cannot create temporary file in C:\WINDOWS\` | `make` lancé depuis **Git Bash** : le runtime MSYS de Git et celui de MSYS2 se mélangent, gcc perd `TMP` | Utiliser le terminal UCRT64 ou PowerShell |
+ | `mkdir: syntaxe incorrecte`, `for` inconnu | `mingw32-make` utilise `cmd.exe` | Utiliser `make` (`C:\msys64\usr\bin\make.exe`) |
+ | `libgtk-4-1.dll introuvable` au lancement | `C:\msys64\ucrt64\bin` absent du PATH | L'ajouter au PATH (ou lancer depuis UCRT64) |
+ | `make tsan` / `make asan` refusés | gcc/MinGW ne supporte pas les sanitizers | Utiliser WSL |
+ 
+-## Linux / WSL (Debian, Ubuntu)
++## Linux / WSL (Debian, Ubuntu, Kali)
++
++Il faut le paquet **de développement** `libgtk-4-dev` (headers + fichier `.pc`) **et**
++`pkg-config`. Le runtime GTK d'un bureau (`libgtk-3-0`, `libgtk-4-1`) ne suffit pas pour
++compiler. `make check-gtk` dit précisément ce qui manque.
+ 
+ ```sh
+ sudo apt install build-essential pkg-config libgtk-4-dev gdb valgrind
+@@ -37,6 +42,10 @@ make asan        # AddressSanitizer + UBSan : fuites, use-after-free, UB
+ make helgrind    # Valgrind/Helgrind sur le test de stress
+ ```
+ 
++Windows et WSL peuvent travailler sur le même dossier : chaque plateforme a son propre
++dossier de build (`build/windows/<profil>`, `build/linux/<profil>`), donc les objets ne se
++mélangent jamais.
++
+ > Il faut valider sous Linux avant le rendu : si le correcteur compile sous Linux, c'est
+ > `pthread` natif (NPTL) qui s'exécutera, pas winpthreads.
+ 
+@@ -49,7 +58,8 @@ make helgrind    # Valgrind/Helgrind sur le test de stress
+ | `make test` | compile et lance toutes les suites, puis affiche le bilan |
+ | `make run ARGS="..."` | lance l'interface GTK |
+ | `make headless ARGS="..."` | lance la simulation console |
+-| `make release` | build `-O2 -DNDEBUG` dans `build/release/` |
++| `make release` | build `-O2 -DNDEBUG` dans `build/<plateforme>/release/` |
++| `make check-gtk` | diagnostique l'installation de GTK4 (paquet manquant, versions incompatibles) |
+ | `make tsan` / `make asan` | tests sous sanitizers (Linux/WSL) |
+ | `make helgrind` | test de stress sous Helgrind (Linux/WSL) |
+ | `make compile-flags` | génère `compile_flags.txt` pour clangd |
+@@ -61,7 +71,7 @@ Variables : `BUILD=debug|release|tsan|asan`, `V=1` (commandes complètes), `CC=c
+ 
+ ## Organisation du build
+ 
+-- Build hors des sources : `build/<profil>/obj/...`, dépendances d'en-têtes automatiques (`-MMD -MP`).
++- Build hors des sources : `build/<plateforme>/<profil>/obj/...`, dépendances d'en-têtes automatiques (`-MMD -MP`).
+ - `src/util` et `src/core` sont compilés en **bibliothèque statique** : les tests s'y lient
+   **sans GTK**.
+ - Les flags GTK ne sont appliqués qu'à `src/gui/*`. Les `-I` de GTK deviennent des
+diff --git a/docs/ROADMAP.md b/docs/ROADMAP.md
+index 3a7ce64..d98d337 100644
+--- a/docs/ROADMAP.md
++++ b/docs/ROADMAP.md
+@@ -1,4 +1,4 @@
+-# Roadmap
++ # Roadmap
+ 
+ Ce document décrit les étapes, de l'état actuel (scaffold qui compile) jusqu'à l'exposé.
+ Chaque phase a un **critère de sortie vérifiable** : on ne passe pas à la suivante tant

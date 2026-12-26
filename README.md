@@ -61,6 +61,8 @@ depuis le terminal **MSYS2 UCRT64** ou depuis PowerShell, mais **pas depuis Git 
 | Arrêt `drain` / `abort` | Arrêt propre sans `pthread_cancel` |
 | Logs horodatés par thread | Entrelacement observable, logger thread-safe |
 | GUI temps réel | Thread-safety de GTK, snapshot vs push |
+| Vue animée « Atelier » : chaque job avance dans la file puis rejoint l'imprimante qui le prend | Les consommateurs tirent le travail, personne ne le distribue |
+| Ajout d'imprimantes à chaud (jusqu'à 16) | Création de thread en cours d'exécution, publication *release* / *acquire* |
 
 ## Arborescence
 
@@ -96,6 +98,9 @@ flowchart LR
     CORE --> K5["stats.[ch] : métriques"]
     CORE --> K6["server.[ch] : façade"]
 
+    SRC --> SCN["scene/<br/>modèle de la vue animée, sans GTK"]
+
+    GUIDIR --> G4["scene_view.[ch] : dessin de l'Atelier"]
     GUIDIR --> G1["app.[ch], main_window.[ch]"]
     GUIDIR --> G2["job_list_view.[ch], printer_panel.[ch]"]
     GUIDIR --> G3["submit_dialog.[ch], log_view.[ch]"]
@@ -105,6 +110,7 @@ flowchart LR
     TESTS --> T2["test_job.c, test_job_queue.c"]
     TESTS --> T3["test_stress.c : 8 prod. x 4 cons."]
     TESTS --> T5["test_workers.c : stats, imprimante, client"]
+    TESTS --> T6["test_scene.c : trajets et géométrie"]
     TESTS --> T4["test_server.c : intégration"]
 ```
 

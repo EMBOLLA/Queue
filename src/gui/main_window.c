@@ -15,6 +15,7 @@
 #include "gui/job_list_view.h"
 #include "gui/log_view.h"
 #include "gui/printer_panel.h"
+#include "gui/scene_view.h"
 #include "gui/submit_dialog.h"
 #include "util/log.h"
 #include "util/time_utils.h"
@@ -46,6 +47,10 @@ struct main_window {
     print_server_t *server;      /**< Non possédé. */
     GtkLabel *phase_label;       /**< Phase du serveur dans la HeaderBar. */
     GtkLabel *stats_label;       /**< Barre de statistiques. */
+    GtkWidget *add_button;       /**< Menu « Ajouter une imprimante ». */
+    uint32_t base_ms_per_page;   /**< Vitesse de printer-1 : référence du menu. */
+    scene_view_t *scene;         /**< Possédé (illustration animée). */
+    GtkWidget *details;          /**< Onglet « Détails » (cartes et listes). */
     printer_panel_t *printers;   /**< Possédé. */
     job_list_view_t *queue_view; /**< Possédé (mode QUEUE). */
     job_list_view_t *history_view; /**< Possédé (mode HISTORY). */
@@ -75,6 +80,45 @@ static void on_new_job_clicked(GtkButton *button, gpointer user_data)
     submit_dialog_present(mw->window, mw->server);
 }
 
+/** Vitesses proposées, en % de la durée de page de printer-1. */
+typedef struct speed_choice {
+    const char *label;
+    uint32_t duration_pct;
+} speed_choice_t;
+
+static const speed_choice_t SPEEDS[] = {
+    {"Rapide : deux fois plus vite que printer-1", 50},
+    {"Normale : comme printer-1", 100},
+    {"Lente : deux fois moins vite que printer-1", 200},
+};
+
+static void on_add_printer_clicked(GtkButton *button, gpointer user_data)
+{
+    main_window_t *mw = user_data;
+    int choice = GPOINTER_TO_INT(g_object_get_data(G_OBJECT(button), "speed-choice"));
+    uint32_t ms = mw->base_ms_per_page * SPEEDS[choice].duration_pct / 100u;
+    server_add_printer(mw->server, PQ_MAX(ms, 1u), NULL); /* refus éventuel déjà loggé */
+    gtk_menu_button_popdown(GTK_MENU_BUTTON(mw->add_button));
+}
+
+static GtkWidget *build_add_button(main_window_t *mw)
+{
+    GtkWidget *box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 2);
+    for (size_t i = 0; i < G_N_ELEMENTS(SPEEDS); ++i) {
+        GtkWidget *item = gtk_button_new_with_label(SPEEDS[i].label);
+        gtk_widget_add_css_class(item, "flat");
+        g_object_set_data(G_OBJECT(item), "speed-choice", GINT_TO_POINTER((int)i));
+        g_signal_connect(item, "clicked", G_CALLBACK(on_add_printer_clicked), mw);
+        gtk_box_append(GTK_BOX(box), item);
+    }
+    GtkWidget *popover = gtk_popover_new();
+    gtk_popover_set_child(GTK_POPOVER(popover), box);
+    GtkWidget *button = gtk_menu_button_new();
+    gtk_menu_button_set_label(GTK_MENU_BUTTON(button), "Ajouter une imprimante");
+    gtk_menu_button_set_popover(GTK_MENU_BUTTON(button), popover);
+    return button;
+}
+
 /** La GtkWindow est détruite : on libère nos structures (pas les widgets). */
 static void on_window_destroy(GtkWidget *widget, gpointer user_data)
 {
@@ -84,6 +128,7 @@ static void on_window_destroy(GtkWidget *widget, gpointer user_data)
     job_list_view_free(mw->queue_view);
     job_list_view_free(mw->history_view);
     log_view_free(mw->logs);
+    scene_view_free(mw->scene);
     free(mw);
 }
 
@@ -125,12 +170,14 @@ main_window_t *main_window_create(GtkApplication *app, print_server_t *server)
     mw->queue_view = job_list_view_create(JOB_LIST_MODE_QUEUE, "File d'attente", server);
     mw->history_view = job_list_view_create(JOB_LIST_MODE_HISTORY, "Historique", server);
     mw->logs = log_view_create(MAIN_WINDOW_LOG_LINES);
+    mw->scene = scene_view_create(server);
     if (mw->printers == NULL || mw->queue_view == NULL || mw->history_view == NULL ||
-        mw->logs == NULL) {
+        mw->logs == NULL || mw->scene == NULL) {
         printer_panel_free(mw->printers);
         job_list_view_free(mw->queue_view);
         job_list_view_free(mw->history_view);
         log_view_free(mw->logs);
+        scene_view_free(mw->scene);
         free(mw);
         return NULL;
     }
@@ -146,6 +193,8 @@ main_window_t *main_window_create(GtkApplication *app, print_server_t *server)
     gtk_widget_add_css_class(new_job, "suggested-action");
     g_signal_connect(new_job, "clicked", G_CALLBACK(on_new_job_clicked), mw);
     gtk_header_bar_pack_start(GTK_HEADER_BAR(header), new_job);
+    mw->add_button = build_add_button(mw);
+    gtk_header_bar_pack_start(GTK_HEADER_BAR(header), mw->add_button);
     GtkWidget *phase = gtk_label_new("");
     mw->phase_label = GTK_LABEL(phase);
     gtk_header_bar_pack_end(GTK_HEADER_BAR(header), phase);
@@ -177,11 +226,22 @@ main_window_t *main_window_create(GtkApplication *app, print_server_t *server)
     gtk_paned_set_shrink_start_child(GTK_PANED(center), FALSE);
     gtk_paned_set_position(GTK_PANED(center), 420);
 
+    mw->details = center;
+
+    /* --- Deux onglets : l'illustration animée et le détail chiffré --- */
+    GtkWidget *stack = gtk_stack_new();
+    gtk_stack_add_titled(GTK_STACK(stack), scene_view_get_widget(mw->scene), "scene", "Atelier");
+    gtk_stack_add_titled(GTK_STACK(stack), center, "details", "Détails");
+    GtkWidget *switcher = gtk_stack_switcher_new();
+    gtk_stack_switcher_set_stack(GTK_STACK_SWITCHER(switcher), GTK_STACK(stack));
+    gtk_header_bar_set_title_widget(GTK_HEADER_BAR(header), switcher);
+
     /* --- Logs en bas --- */
     GtkWidget *logs = log_view_get_widget(mw->logs);
     set_margins(logs, 8);
     GtkWidget *outer = gtk_paned_new(GTK_ORIENTATION_VERTICAL);
-    gtk_paned_set_start_child(GTK_PANED(outer), center);
+    gtk_paned_set_start_child(GTK_PANED(outer), stack);
+    gtk_paned_set_shrink_start_child(GTK_PANED(outer), FALSE);
     gtk_paned_set_end_child(GTK_PANED(outer), logs);
     gtk_paned_set_position(GTK_PANED(outer), 540);
     gtk_widget_set_vexpand(outer, TRUE);
@@ -230,6 +290,16 @@ void main_window_update(main_window_t *window, const server_snapshot_t *snapshot
              (unsigned long long)st->jobs_promoted, clients_active, snapshot->client_count);
     gtk_label_set_text(window->stats_label, text);
 
+    if (snapshot->printer_count > 0) {
+        window->base_ms_per_page = snapshot->printers[0].ms_per_page;
+    }
+    gtk_widget_set_sensitive(window->add_button, snapshot->phase == SERVER_PHASE_RUNNING &&
+                                                     snapshot->printer_count < PQ_MAX_PRINTERS);
+
+    scene_view_update(window->scene, snapshot);
+    if (!gtk_widget_get_mapped(window->details)) {
+        return; /* onglet caché : inutile de reconstruire ses listes 10 fois par seconde */
+    }
     printer_panel_update(window->printers, snapshot->printers, snapshot->printer_count);
     job_list_view_update(window->queue_view, snapshot->queued, snapshot->queued_count,
                          snapshot->queue_capacity);

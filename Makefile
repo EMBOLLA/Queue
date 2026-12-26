@@ -123,7 +123,8 @@ GTK_CFLAGS     := $(patsubst -I%,-isystem %,$(GTK_CFLAGS_RAW))
 # -----------------------------------------------------------------------------
 #  Sources / objets / binaires
 # -----------------------------------------------------------------------------
-CORE_SRCS := $(wildcard $(SRC_DIR)/util/*.c) $(wildcard $(SRC_DIR)/core/*.c)
+CORE_SRCS := $(wildcard $(SRC_DIR)/util/*.c) $(wildcard $(SRC_DIR)/core/*.c) \
+             $(wildcard $(SRC_DIR)/scene/*.c)
 GUI_SRCS  := $(wildcard $(SRC_DIR)/gui/*.c)
 APP_SRCS  := $(SRC_DIR)/main.c $(SRC_DIR)/headless.c
 TEST_SRCS := $(wildcard $(TEST_DIR)/test_*.c)

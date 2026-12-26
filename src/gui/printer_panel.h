@@ -4,8 +4,8 @@
  *
  * Carte = nom + état (pastille colorée) + job courant + GtkProgressBar
  * (pages_printed / pages) + bouton Pause/Reprendre + compteurs.
- * Les widgets sont créés UNE fois (le nombre d'imprimantes est fixe) puis
- * seulement mis à jour : pas de reconstruction à chaque tick.
+ * Chaque carte est créée UNE fois puis seulement mise à jour. Une imprimante
+ * ajoutée à chaud (server_add_printer) reçoit sa carte au tick suivant.
  *
  * Toutes les fonctions : thread GTK uniquement.
  */
