@@ -16,7 +16,8 @@ flowchart TB
     P4 --> P7["Phase 7 : interface GTK<br/>FAIT, clics à valider"]:::done
     P5 --> P6["Phase 6 : validation Linux / WSL<br/>TSan, ASan, Helgrind"]
     P6 --> P8["Phase 8 : préparation de l'exposé"]
-    P7 --> P8
+    P7 --> P7B["Phase 7 bis : vue Atelier<br/>et imprimantes à chaud<br/>FAIT"]:::done
+    P7B --> P8
     P8 -. "si le temps le permet" .-> P9["Phase 9 : extensions"]
 
     classDef done fill:#2e7d32,color:#fff,stroke:#1b5e20
@@ -34,6 +35,7 @@ flowchart TB
 | 5 | `headless.c` | `make headless` déroule une simulation complète, Ctrl+C propre | fait (Windows + Linux, `printq-cli` sous TSan et ASan propre) |
 | 6 | Validation sous Linux / WSL | `make tsan`, `make asan`, `make helgrind` sans rapport | à faire |
 | 7 | `gui/*` | `make run` : soumettre, annuler, mettre en pause, fermer sans gel | fait sous Windows (affichage et fermeture vérifiés, clics à valider à la main) |
+| 7 bis | Vue animée « Atelier », `server_add_printer` | `test_scene` et `test_server` passent, TSan et ASan propres | fait |
 | 8 | Slides, scénarios de démo, répétition | démo chronométrée, plan B headless prêt | à faire |
 | 9 | Extensions optionnelles | voir la liste en fin de document | optionnel |
 
@@ -226,6 +228,26 @@ Choix d'implémentation à connaître pour l'oral :
 - **fermer la fenêtre = arrêt ABORT**, quel que soit `--shutdown` : un DRAIN imprimerait toute
   la file avec un processus encore vivant mais sans fenêtre.
 
+## Phase 7 bis : vue « Atelier » et imprimantes à chaud
+
+Fichiers : [src/scene/](../src/scene/), [scene_view.c](../src/gui/scene_view.c),
+[server.c](../src/core/server.c)
+
+- [x] File à lacets : une place dessinée par slot, liasse plus épaisse si plus de pages,
+      couleur selon la priorité, flèche si promue par l'aging
+- [x] Trajet animé file → guichet (mutex) → imprimante, avec une phrase qui explique
+      **pourquoi** cette imprimante a pris ce job
+- [x] Clic sur une imprimante : pause ou reprise. Emplacement « + » et menu du haut
+      (rapide, normale, lente) : ajout d'une imprimante, jusqu'à 16
+- [x] `server_add_printer` : vrai thread consommateur lancé pendant que le serveur tourne
+
+**Sortie** : `test_scene` (9 tests) et `test_server` (7 tests, dont un ajout sous charge par
+deux threads) passent sous Windows et Linux, TSan et ASan propres.
+
+**Pour l'exposé** : commencer avec une seule imprimante. La file se remplit, les clients
+attendent. Ajouter des imprimantes en direct et regarder la file se vider. Insister sur un
+point : personne ne distribue les jobs, chaque imprimante libre vient chercher le premier.
+
 ## Phase 8 : préparation de l'exposé
 
 ### Plan proposé
@@ -248,6 +270,7 @@ flowchart LR
 | Backpressure | `make run ARGS="-p 1 -c 8 --capacity 2"` | clients bloqués sur file pleine |
 | Famine sans aging | `make headless ARGS="--aging 0 --high-pct 70 -p 1"` | les jobs BASSE attendent très longtemps |
 | Famine corrigée | `make headless ARGS="--aging 2000 --high-pct 70 -p 1"` | promotions, attente max réduite |
+| Passage à l'échelle | `make run ARGS="-p 1 -c 6 -j 0"`, puis ajouter des imprimantes une à une | la file pleine se vide à mesure que des threads s'ajoutent |
 | Annulation pendant l'impression | GUI, bouton annuler sur un job long | arrêt entre deux pages, attente interruptible |
 | Arrêt ABORT sous charge | `make headless ARGS="-j 0 --duration 5 --shutdown abort"` | aucun thread bloqué, arrêt immédiat |
 

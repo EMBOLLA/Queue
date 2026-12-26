@@ -22,6 +22,7 @@
 
 #include <inttypes.h>
 #include <pthread.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -35,10 +36,15 @@ struct print_server {
     pq_config_t cfg;              /**< Copie de la configuration. */
     job_queue_t *queue;           /**< Possédée. */
     stats_t *stats;               /**< Possédée. */
-    printer_t *printers[PQ_MAX_PRINTERS];
-    size_t printer_count;
     client_t *clients[PQ_MAX_CLIENTS];
     size_t client_count;
+
+    /* ---- Tableau qui ne fait que GRANDIR (server_add_printer) ----
+     * Écrit sous lifecycle_lock, lu sans verrou : on remplit la case, PUIS on
+     * publie le nouveau nombre (store release). Un lecteur qui lit N (load
+     * acquire, voir printer_count) voit donc N cases entièrement initialisées. */
+    printer_t *printers[PQ_MAX_PRINTERS];
+    atomic_size_t printer_count;
 
     /* ---- Protégé par lifecycle_lock (verrou le plus externe) ---- */
     pthread_mutex_t lifecycle_lock;
@@ -60,6 +66,12 @@ static const char *const CLIENT_NAMES[] = {
 /* ========================================================================= */
 /*  Fonctions internes                                                        */
 /* ========================================================================= */
+
+/** Nombre d'imprimantes publiées : les cases [0, N[ sont lisibles sans verrou. */
+static size_t printer_count(print_server_t *s)
+{
+    return atomic_load_explicit(&s->printer_count, memory_order_acquire);
+}
 
 /** Ajoute un job terminé à l'historique (écrase le plus ancien si plein). */
 static void history_push(print_server_t *s, const job_snapshot_t *snap)
@@ -121,7 +133,8 @@ static pq_status_t cancel_locked(void *ctx)
     if (job_queue_remove_locked(c->server->queue, c->id, &c->removed) == PQ_OK) {
         return PQ_OK; /* finalisé par l'appelant, une fois le verrou relâché */
     }
-    for (size_t i = 0; i < c->server->printer_count; ++i) {
+    size_t printers = printer_count(c->server);
+    for (size_t i = 0; i < printers; ++i) {
         if (printer_cancel_job(c->server->printers[i], c->id) == PQ_OK) {
             return PQ_OK; /* l'imprimante finalisera via on_job_finished */
         }
@@ -145,13 +158,53 @@ static size_t cancel_job_list(print_server_t *s, job_t *list)
     return n;
 }
 
+/** Crée (sans la lancer ni la publier) l'imprimante d'indice `index`. */
+static printer_t *make_printer(print_server_t *s, size_t index, uint32_t ms_per_page)
+{
+    printer_config_t pc = {.id = (int)index, .ms_per_page = ms_per_page};
+    snprintf(pc.name, sizeof pc.name, "printer-%zu", index + 1);
+    return printer_create(&pc, s->queue, s->stats, on_job_finished, s);
+}
+
+/** Rend l'imprimante `index` visible de tous les threads (publication release). */
+static void publish_printer(print_server_t *s, size_t index, printer_t *printer)
+{
+    s->printers[index] = printer;
+    atomic_store_explicit(&s->printer_count, index + 1, memory_order_release);
+}
+
+/** Contexte de start_and_publish_locked. */
+typedef struct add_printer_ctx {
+    print_server_t *server;
+    printer_t *printer;
+    size_t index;
+} add_printer_ctx_t;
+
+/**
+ * Exécutée SOUS le verrou de la file (job_queue_with_lock). Le nouveau thread
+ * bloque dans job_queue_pop tant que ce verrou est tenu : quand il prend son
+ * premier job, l'imprimante est déjà publiée. Lancer puis publier hors verrou
+ * ouvrirait une fenêtre où un job serait chez une imprimante que
+ * server_cancel_job ne connaît pas encore.
+ */
+static pq_status_t start_and_publish_locked(void *ctx)
+{
+    add_printer_ctx_t *a = ctx;
+    pq_status_t st = printer_start(a->printer);
+    if (st == PQ_OK) {
+        publish_printer(a->server, a->index, a->printer);
+    }
+    return st;
+}
+
 /** Libère tout ce qui a été créé (threads déjà joints ou jamais lancés). */
 static void destroy_parts(print_server_t *s)
 {
     for (size_t i = 0; i < s->client_count; ++i) {
         client_destroy(s->clients[i]);
     }
-    for (size_t i = 0; i < s->printer_count; ++i) {
+    size_t printers = printer_count(s);
+    for (size_t i = 0; i < printers; ++i) {
         printer_destroy(s->printers[i]);
     }
     job_queue_destroy(s->queue); /* libère les jobs éventuellement restants */
@@ -206,18 +259,14 @@ print_server_t *server_create(const pq_config_t *config)
     }
 
     for (size_t i = 0; i < config->printer_count; ++i) {
-        printer_config_t pc = {
-            .id = (int)i,
-            /* Vitesses différentes pour rendre le parallélisme visible :
-             * imprimante 1 = base, 2 = 1,5x plus lente, 3 = 2x... */
-            .ms_per_page = (uint32_t)((uint64_t)config->ms_per_page * (2 + i) / 2),
-        };
-        snprintf(pc.name, sizeof pc.name, "printer-%zu", i + 1);
-        s->printers[i] = printer_create(&pc, s->queue, s->stats, on_job_finished, s);
-        if (s->printers[i] == NULL) {
+        /* Vitesses différentes pour rendre le parallélisme visible :
+         * imprimante 1 = base, 2 = 1,5x plus lente, 3 = 2x... */
+        printer_t *printer =
+            make_printer(s, i, (uint32_t)((uint64_t)config->ms_per_page * (2 + i) / 2));
+        if (printer == NULL) {
             goto fail;
         }
-        s->printer_count++;
+        publish_printer(s, i, printer);
     }
 
     uint64_t base_seed = config->seed != 0 ? config->seed : time_now_realtime_ms();
@@ -246,7 +295,7 @@ print_server_t *server_create(const pq_config_t *config)
     }
 
     LOG_INFO("serveur créé : %zu imprimante(s), %zu client(s), file de %zu place(s)",
-             s->printer_count, s->client_count, config->queue_capacity);
+             printer_count(s), s->client_count, config->queue_capacity);
     return s;
 
 fail:
@@ -290,7 +339,7 @@ pq_status_t server_start(print_server_t *server)
     /* 1. Consommateurs d'abord : ils sont prêts quand les premiers jobs arrivent. */
     size_t printers_started = 0;
     pq_status_t status = PQ_OK;
-    for (; printers_started < server->printer_count; ++printers_started) {
+    for (; printers_started < printer_count(server); ++printers_started) {
         status = printer_start(server->printers[printers_started]);
         if (status != PQ_OK) {
             break;
@@ -360,6 +409,8 @@ pq_status_t server_stop(print_server_t *server, pq_shutdown_mode_t mode)
         return PQ_OK; /* déjà arrêté ou arrêt en cours ailleurs : idempotent */
     }
 
+    /* Figé : server_add_printer exige la phase RUNNING, sous lifecycle_lock. */
+    size_t printers = printer_count(server);
     LOG_INFO("arrêt du serveur (mode %s)", config_shutdown_mode_str(mode));
     uint64_t t0 = time_now_ms();
 
@@ -374,13 +425,13 @@ pq_status_t server_stop(print_server_t *server, pq_shutdown_mode_t mode)
         if (n > 0) {
             LOG_INFO("%zu job(s) en file annulé(s)", n);
         }
-        for (size_t i = 0; i < server->printer_count; ++i) {
+        for (size_t i = 0; i < printers; ++i) {
             printer_request_stop(server->printers[i]);
         }
     } else {
         /* 2b. DRAIN : une imprimante en pause ne viderait jamais la file et
          *     son pthread_join bloquerait pour toujours : on la relance. */
-        for (size_t i = 0; i < server->printer_count; ++i) {
+        for (size_t i = 0; i < printers; ++i) {
             printer_snapshot_t ps;
             printer_get_snapshot(server->printers[i], &ps);
             if (ps.state == PRINTER_STATE_PAUSED) {
@@ -399,7 +450,7 @@ pq_status_t server_stop(print_server_t *server, pq_shutdown_mode_t mode)
     for (size_t i = 0; i < server->client_count; ++i) {
         client_join(server->clients[i]);
     }
-    for (size_t i = 0; i < server->printer_count; ++i) {
+    for (size_t i = 0; i < printers; ++i) {
         printer_join(server->printers[i]);
     }
 
@@ -502,7 +553,7 @@ pq_status_t server_pause_printer(print_server_t *server, size_t index)
     if (server == NULL) {
         return PQ_ERR_INVALID_ARG;
     }
-    if (index >= server->printer_count) {
+    if (index >= printer_count(server)) {
         return PQ_ERR_NOT_FOUND;
     }
     return printer_pause(server->printers[index]);
@@ -513,10 +564,51 @@ pq_status_t server_resume_printer(print_server_t *server, size_t index)
     if (server == NULL) {
         return PQ_ERR_INVALID_ARG;
     }
-    if (index >= server->printer_count) {
+    if (index >= printer_count(server)) {
         return PQ_ERR_NOT_FOUND;
     }
     return printer_resume(server->printers[index]);
+}
+
+pq_status_t server_add_printer(print_server_t *server, uint32_t ms_per_page, size_t *out_index)
+{
+    if (server == NULL) {
+        return PQ_ERR_INVALID_ARG;
+    }
+    /* lifecycle_lock tenu de bout en bout : un seul ajout à la fois, et aucun
+     * arrêt entre le test de la phase et le lancement du thread (sinon
+     * server_stop pourrait oublier de joindre la nouvelle imprimante). */
+    PQ_PTHREAD_CHECK(pthread_mutex_lock(&server->lifecycle_lock));
+    pq_status_t st = PQ_OK;
+    size_t index = printer_count(server);
+    printer_t *printer = NULL;
+    if (server->phase != SERVER_PHASE_RUNNING) {
+        st = PQ_ERR_INVALID_STATE;
+    } else if (index >= PQ_MAX_PRINTERS) {
+        st = PQ_ERR_LIMIT_REACHED;
+    } else {
+        printer = make_printer(server, index, ms_per_page != 0 ? ms_per_page
+                                                               : server->cfg.ms_per_page);
+        st = printer != NULL ? PQ_OK : PQ_ERR_NO_MEMORY;
+    }
+    if (st == PQ_OK) {
+        add_printer_ctx_t ctx = {.server = server, .printer = printer, .index = index};
+        st = job_queue_with_lock(server->queue, start_and_publish_locked, &ctx);
+        if (st != PQ_OK) {
+            printer_destroy(printer); /* jamais publiée : personne d'autre ne la voit */
+        }
+    }
+    PQ_PTHREAD_CHECK(pthread_mutex_unlock(&server->lifecycle_lock));
+
+    if (st != PQ_OK) {
+        LOG_WARN("ajout d'une imprimante refusé : %s", pq_status_str(st));
+        return st;
+    }
+    if (out_index != NULL) {
+        *out_index = index;
+    }
+    LOG_INFO("printer-%zu ajoutée à chaud", index + 1);
+    return PQ_OK;
 }
 
 /* ========================================================================= */
@@ -547,8 +639,8 @@ void server_get_snapshot(print_server_t *server, server_snapshot_t *out)
     out->queue_capacity = job_queue_capacity(server->queue);
     out->queued_count = job_queue_snapshot(server->queue, out->queued, PQ_MAX_QUEUE_CAPACITY);
 
-    out->printer_count = server->printer_count;
-    for (size_t i = 0; i < server->printer_count; ++i) {
+    out->printer_count = printer_count(server); /* lu UNE fois : il peut grandir */
+    for (size_t i = 0; i < out->printer_count; ++i) {
         printer_get_snapshot(server->printers[i], &out->printers[i]);
     }
 
@@ -584,7 +676,8 @@ static bool is_idle(print_server_t *s)
     if (job_queue_size(s->queue) != 0) {
         return false;
     }
-    for (size_t i = 0; i < s->printer_count; ++i) {
+    size_t printers = printer_count(s);
+    for (size_t i = 0; i < printers; ++i) {
         printer_snapshot_t ps;
         printer_get_snapshot(s->printers[i], &ps);
         if (ps.has_job) {

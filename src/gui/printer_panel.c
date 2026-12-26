@@ -2,9 +2,9 @@
  * @file printer_panel.c
  * @brief Cartes des imprimantes (phase 7). Thread GTK uniquement.
  *
- * Le nombre d'imprimantes est fixe : les cartes sont construites UNE fois,
- * puis seulement mises à jour à chaque tick (texte, barre de progression,
- * classe CSS d'état). Aucune reconstruction de widgets.
+ * Chaque carte est construite UNE fois, puis seulement mise à jour à chaque
+ * tick (texte, barre de progression, classe CSS d'état). Le nombre d'imprimantes
+ * ne fait que grandir : une nouvelle imprimante ajoute une carte à la fin.
  *
  * Le bouton Pause/Reprendre agit selon l'état AFFICHÉ au dernier tick. Si
  * l'état réel a changé entre-temps, le tick suivant corrige l'affichage :
@@ -180,7 +180,11 @@ void printer_panel_update(printer_panel_t *panel, const printer_snapshot_t *prin
     if (panel == NULL || printers == NULL) {
         return;
     }
-    size_t n = PQ_MIN(count, panel->count);
+    size_t n = PQ_MIN(count, (size_t)PQ_MAX_PRINTERS);
+    while (panel->count < n) { /* imprimantes ajoutées depuis le dernier tick */
+        build_card(panel, panel->count);
+        panel->count++;
+    }
     for (size_t i = 0; i < n; ++i) {
         update_card(&panel->cards[i], &printers[i]);
     }

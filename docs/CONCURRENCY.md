@@ -13,6 +13,7 @@ Ce document sert de base aux slides de l'exposé.
 | Statistiques | tous | mutex interne | moyennes calculées sur des compteurs incohérents |
 | Logger | tous | mutex interne (feuille) | lignes mélangées |
 | Ring de logs pour la GUI | logger, GUI | mutex interne (feuille absolue) | perte silencieuse de lignes |
+| Liste des imprimantes (elle ne fait que grandir) | GUI, serveur, annulation | écriture sous `lifecycle`, nombre publié en *release*, lu en *acquire* | lecture d'une case pas encore remplie |
 | Compteur d'id de job | `job_create` (tout thread) | `atomic_fetch_add` | ids dupliqués |
 | Flag d'annulation d'un job | serveur, imprimante | `atomic_bool` | lecture déchirée sans verrou |
 | Seuil de log | tous | `atomic_int` | aucun verrou pour filtrer un message |
@@ -41,6 +42,7 @@ Où l'imbrication se produit réellement :
 |---|---|
 | `job_queue_pop` → handoff | queue → printer[i] |
 | `server_cancel_job` (via `job_queue_with_lock`) | queue → printer[0..N-1] |
+| `server_add_printer` | lifecycle → queue → printer[N] |
 | `LOG_*` sous n'importe quel verrou | X → log → log_ring |
 
 Corollaires :
@@ -65,6 +67,37 @@ Ils sont vrais chaque fois que le mutex est relâché :
 
 Pour le débogage, une fonction `static void check_invariants_locked(q)` appelée sous
 `#ifdef PQ_DEBUG` à la fin de chaque push/pop attrape les bugs au plus près.
+
+### Ajouter une imprimante sans casser l'invariant 5
+
+`server_add_printer` lance un nouveau thread pendant que le serveur tourne. L'ordre
+« lancer, puis publier » ouvre une fenêtre de course : le thread peut prendre un job alors
+que `server_cancel_job` ne connaît pas encore son imprimante, et répond « introuvable ».
+Les deux étapes se font donc **sous le verrou de la file** :
+
+```mermaid
+sequenceDiagram
+    participant G as GUI
+    participant S as serveur
+    participant Q as verrou de la file
+    participant T as nouveau thread
+    G->>S: server_add_printer
+    S->>S: lock(lifecycle), phase RUNNING ?
+    S->>Q: lock(queue)
+    S->>T: pthread_create
+    T->>Q: job_queue_pop : attend le verrou
+    S->>S: case N remplie, puis nombre = N + 1 (release)
+    S->>Q: unlock(queue)
+    Q-->>T: verrou obtenu, l'imprimante est déjà visible
+    S->>S: unlock(lifecycle)
+```
+
+- `lifecycle` est tenu de bout en bout : un arrêt ne peut pas s'intercaler, donc
+  `server_stop` n'oublie jamais de joindre la nouvelle imprimante.
+- Les lecteurs ne prennent **aucun verrou** : une lecture *acquire* du nombre garantit que
+  les cases correspondantes sont entièrement écrites.
+- Il n'y a pas de suppression : retirer une case pendant qu'un autre thread la lit
+  demanderait un mécanisme de récupération (compteur de références, par exemple).
 
 ## 4. Schémas canoniques
 

@@ -1,0 +1,1394 @@
+diff --git a/docs/ROADMAP.md b/docs/ROADMAP.md
+index 239f184..3242a70 100644
+--- a/docs/ROADMAP.md
++++ b/docs/ROADMAP.md
+@@ -13,7 +13,7 @@ flowchart TB
+     P2 --> P3["Phase 3 : stats, imprimantes, clients<br/>FAIT"]:::done
+     P3 --> P4["Phase 4 : serveur<br/>FAIT"]:::done
+     P4 --> P5["Phase 5 : mode headless<br/>FAIT"]:::done
+-    P4 --> P7["Phase 7 : interface GTK"]
++    P4 --> P7["Phase 7 : interface GTK<br/>FAIT, clics à valider"]:::done
+     P5 --> P6["Phase 6 : validation Linux / WSL<br/>TSan, ASan, Helgrind"]
+     P6 --> P8["Phase 8 : préparation de l'exposé"]
+     P7 --> P8
+@@ -33,7 +33,7 @@ flowchart TB
+ | 4 | `core/server.c` | `test_server` passe, `make test` entièrement vert | fait (6/6 suites, Windows + Linux, TSan et ASan propres) |
+ | 5 | `headless.c` | `make headless` déroule une simulation complète, Ctrl+C propre | fait (Windows + Linux, `printq-cli` sous TSan et ASan propre) |
+ | 6 | Validation sous Linux / WSL | `make tsan`, `make asan`, `make helgrind` sans rapport | à faire |
+-| 7 | `gui/*` | `make run` : soumettre, annuler, mettre en pause, fermer sans gel | à faire |
++| 7 | `gui/*` | `make run` : soumettre, annuler, mettre en pause, fermer sans gel | fait sous Windows (affichage et fermeture vérifiés, clics à valider à la main) |
+ | 8 | Slides, scénarios de démo, répétition | démo chronométrée, plan B headless prêt | à faire |
+ | 9 | Extensions optionnelles | voir la liste en fin de document | optionnel |
+ 
+@@ -194,15 +194,38 @@ comme preuves pour les slides.
+ 
+ Fichiers : [src/gui/](../src/gui/)
+ 
+-- [ ] `log_view` (le plus simple, utile pour déboguer le reste)
+-- [ ] `job_list_view` (file et historique, bouton annuler)
+-- [ ] `printer_panel` (cartes, progression, pause)
+-- [ ] `submit_dialog` (soumission **non bloquante**)
+-- [ ] `main_window` puis `app` (timer de rafraîchissement, arrêt propre)
++- [x] `log_view` (le plus simple, utile pour déboguer le reste)
++- [x] `job_list_view` (file et historique, bouton annuler)
++- [x] `printer_panel` (cartes, progression, pause)
++- [x] `submit_dialog` (soumission **non bloquante**)
++- [x] `main_window` puis `app` (timer de rafraîchissement, arrêt propre)
+ 
+ **Sortie** : soumettre, annuler en file, annuler pendant l'impression, mettre en pause,
+ fermer la fenêtre pendant une simulation chargée. Aucun gel, aucun crash.
+ 
++Vérifié automatiquement sous Windows : compilation sans warning, fenêtre affichée sans
++aucun avertissement GTK/GLib, rafraîchissement en direct (cartes, file, historique, logs,
++promotions par aging visibles « haute ↑ »), fermeture sous charge en environ 400 ms avec
++le code de sortie 0. **Reste à valider à la main** (pas de clic possible depuis l'outillage) :
++
++- [ ] « Nouveau job » : soumission OK, puis file pleine (`--capacity 2 -p 1`) : message d'erreur, aucun gel
++- [ ] « Annuler » sur un job en file, puis sur un job long en cours d'impression
++- [ ] « Pause » / « Reprendre » sur une imprimante en cours d'impression
++- [ ] Compilation et lancement sous Linux une fois `libgtk-4-dev` installé
++
++Choix d'implémentation à connaître pour l'oral :
++
++- **pull, pas push** : un timer GTK de 100 ms lit un snapshot ; les workers n'appellent
++  jamais GTK et ne connaissent pas la GUI ;
++- les logs passent par le `log_ring` vidé par le même timer : un worker n'attend jamais la GUI ;
++- `job_list_view` ne reconstruit la liste que si sa **signature** (hash FNV-1a du contenu
++  affiché) change : au repos, un tick ne coûte presque rien ;
++- le bouton Annuler ne connaît que l'**id** du job (copié), jamais un pointeur ;
++- la fenêtre de soumission appelle `server_submit` avec `timeout_ms = 0` : file pleine =
++  message, jamais d'attente dans le thread GTK ;
++- **fermer la fenêtre = arrêt ABORT**, quel que soit `--shutdown` : un DRAIN imprimerait toute
++  la file avec un processus encore vivant mais sans fenêtre.
++
+ ## Phase 8 : préparation de l'exposé
+ 
+ ### Plan proposé
+diff --git a/src/gui/app.c b/src/gui/app.c
+index 38f7b8a..13bd29c 100644
+--- a/src/gui/app.c
++++ b/src/gui/app.c
+@@ -1,29 +1,16 @@
+ /**
+  * @file app.c
+- * @brief Cycle de vie de l'application GTK (À IMPLÉMENTER).
++ * @brief Cycle de vie de l'application GTK (phase 7).
+  *
+- * Callbacks statiques à écrire :
++ * Seul fichier qui relie le monde GTK (un seul thread) au serveur (N + M
++ * threads). Le pont est volontairement minimal :
++ *  - un timer GTK (100 ms) lit un SNAPSHOT du serveur et redessine ;
++ *  - le même timer vide le RING de logs alimenté par les workers.
++ * Aucun thread worker n'appelle GTK, aucun widget ne voit un job_t.
+  *
+- *  - static void on_activate(GtkApplication *app, gpointer user_data)
+- *      gui_app_t *ga = user_data ;
+- *      ga->window = main_window_create(app, ga->server) ;
+- *      gtk_window_present(main_window_get_window(ga->window)) ;
+- *      ga->refresh_source_id = g_timeout_add(GUI_REFRESH_PERIOD_MS, on_refresh_tick, ga) ;
+- *
+- *  - static gboolean on_refresh_tick(gpointer user_data)     // thread GTK uniquement
+- *      server_get_snapshot(ga->server, ga->snapshot) ;
+- *      main_window_update(ga->window, ga->snapshot) ;
+- *      n = log_ring_drain(ga->logs, batch, ...) ; main_window_append_logs(ga->window, batch, n) ;
+- *      return G_SOURCE_CONTINUE ;
+- *
+- *  - static void on_shutdown(GApplication *app, gpointer user_data)
+- *      g_source_remove(refresh_source_id) AVANT server_stop (le tick ne doit
+- *      plus lire un serveur en cours de destruction).
+- *
+- * Remarque : server_stop peut prendre du temps en mode DRAIN (impression des
+- * jobs restants) et gèle l'UI pendant ce temps. Amélioration possible : passer
+- * en ABORT à la fermeture, ou lancer l'arrêt dans un thread et fermer la
+- * fenêtre quand il signale la fin (via g_idle_add).
++ * Fermeture de la fenêtre = arrêt ABORT (immédiat), quel que soit
++ * --shutdown : un arrêt DRAIN imprimerait toute la file, et le processus
++ * resterait vivant plusieurs secondes après la disparition de la fenêtre.
+  */
+ #include "gui/app.h"
+ 
+@@ -36,6 +23,8 @@
+ 
+ /** Capacité du ring de logs workers -> GUI. */
+ #define GUI_LOG_RING_CAPACITY 1024
++/** Lignes de log retirées du ring à chaque tick (au plus). */
++#define GUI_LOG_BATCH 128
+ 
+ /** État global de l'application GTK (une instance, sur la pile de gui_app_run). */
+ typedef struct gui_app {
+@@ -49,17 +38,121 @@ typedef struct gui_app {
+     guint refresh_source_id;       /**< Id du g_timeout_add (0 si inactif). */
+ } gui_app_t;
+ 
++/** Tick de rafraîchissement : thread GTK uniquement. */
++static gboolean on_refresh_tick(gpointer user_data)
++{
++    gui_app_t *ga = user_data;
++    if (ga->window == NULL) {
++        return G_SOURCE_CONTINUE;
++    }
++    server_get_snapshot(ga->server, ga->snapshot);
++    main_window_update(ga->window, ga->snapshot);
++
++    log_ring_entry_t batch[GUI_LOG_BATCH];
++    size_t n = log_ring_drain(ga->logs, batch, G_N_ELEMENTS(batch));
++    if (n > 0) {
++        main_window_append_logs(ga->window, batch, n);
++    }
++    return G_SOURCE_CONTINUE;
++}
++
++/**
++ * La fenêtre est détruite : plus aucun tick ne doit toucher ses vues.
++ * Exécuté dans la même émission de "destroy" que la libération de
++ * main_window_t : aucun tick ne peut s'intercaler (un seul thread).
++ */
++static void on_window_destroy(GtkWidget *widget, gpointer user_data)
++{
++    (void)widget;
++    gui_app_t *ga = user_data;
++    if (ga->refresh_source_id != 0) {
++        g_source_remove(ga->refresh_source_id);
++        ga->refresh_source_id = 0;
++    }
++    ga->window = NULL;
++}
++
++static void on_activate(GtkApplication *app, gpointer user_data)
++{
++    gui_app_t *ga = user_data;
++    if (ga->window != NULL) {
++        gtk_window_present(main_window_get_window(ga->window));
++        return;
++    }
++    ga->window = main_window_create(app, ga->server);
++    if (ga->window == NULL) {
++        LOG_ERROR("impossible de créer la fenêtre principale");
++        g_application_quit(G_APPLICATION(app));
++        return;
++    }
++    GtkWindow *window = main_window_get_window(ga->window);
++    g_signal_connect(window, "destroy", G_CALLBACK(on_window_destroy), ga);
++    on_refresh_tick(ga); /* premier affichage sans attendre 100 ms */
++    ga->refresh_source_id = g_timeout_add(GUI_REFRESH_PERIOD_MS, on_refresh_tick, ga);
++    gtk_window_present(window);
++}
++
+ pq_status_t gui_app_run(const pq_config_t *config)
+ {
+-    /* TODO: voir la séquence dans app.h. Exemple de squelette :
+-     *   gui_app_t ga = { .config = config, .log_sink_id = -1 };
+-     *   ga.gtk_app = gtk_application_new("fr.printq.Server", G_APPLICATION_DEFAULT_FLAGS);
+-     *   g_signal_connect(ga.gtk_app, "activate", G_CALLBACK(on_activate), &ga);
+-     *   char *argv0[] = {"printq", NULL};
+-     *   int status = g_application_run(G_APPLICATION(ga.gtk_app), 1, argv0);
+-     */
+-    PQ_UNUSED(config);
+-    gui_app_t unused = {0};
+-    PQ_UNUSED(unused);
+-    return PQ_ERR_NOT_IMPLEMENTED;
++    if (config == NULL) {
++        return PQ_ERR_INVALID_ARG;
++    }
++    gui_app_t ga = {.config = config, .log_sink_id = -1};
++    pq_status_t status = PQ_OK;
++
++    ga.logs = log_ring_create(GUI_LOG_RING_CAPACITY);
++    ga.snapshot = server_snapshot_alloc();
++    if (ga.logs == NULL || ga.snapshot == NULL) {
++        status = PQ_ERR_NO_MEMORY;
++        goto cleanup;
++    }
++    /* Les logs de TOUS les threads arrivent dans le ring ; le timer GTK les vide. */
++    log_add_sink(log_ring_sink, ga.logs, &ga.log_sink_id);
++
++    ga.server = server_create(config);
++    if (ga.server == NULL) {
++        status = PQ_ERR_INVALID_ARG;
++        goto cleanup;
++    }
++    status = server_start(ga.server);
++    if (status != PQ_OK) {
++        goto cleanup;
++    }
++
++    /* NON_UNIQUE : pas d'enregistrement D-Bus d'instance unique (inutile ici,
++     * et source d'erreurs sous Windows / WSL sans bus de session). */
++    ga.gtk_app = gtk_application_new("fr.printq.Server", G_APPLICATION_NON_UNIQUE);
++    g_signal_connect(ga.gtk_app, "activate", G_CALLBACK(on_activate), &ga);
++
++    /* argc = 1 : les options ont déjà été traitées par getopt, GTK refuserait
++     * celles qu'il ne connaît pas. */
++    char arg0[] = "printq";
++    char *argv[] = {arg0, NULL};
++    int rc = g_application_run(G_APPLICATION(ga.gtk_app), 1, argv);
++    if (rc != 0) {
++        status = PQ_ERR_INVALID_STATE;
++    }
++
++cleanup:
++    if (ga.refresh_source_id != 0) {
++        g_source_remove(ga.refresh_source_id);
++        ga.refresh_source_id = 0;
++    }
++    if (ga.server != NULL) {
++        if (server_get_phase(ga.server) == SERVER_PHASE_RUNNING) {
++            LOG_INFO("fenêtre fermée : arrêt immédiat du serveur");
++            server_stop(ga.server, PQ_SHUTDOWN_ABORT);
++        }
++        server_destroy(ga.server);
++    }
++    /* Retirer le sink AVANT de détruire le ring : plus aucun thread n'y écrit. */
++    if (ga.log_sink_id >= 0) {
++        log_remove_sink(ga.log_sink_id);
++    }
++    log_ring_destroy(ga.logs);
++    server_snapshot_free(ga.snapshot);
++    if (ga.gtk_app != NULL) {
++        g_object_unref(ga.gtk_app);
++    }
++    return status;
+ }
+diff --git a/src/gui/job_list_view.c b/src/gui/job_list_view.c
+index b4ab04d..fe0976b 100644
+--- a/src/gui/job_list_view.c
++++ b/src/gui/job_list_view.c
+@@ -1,19 +1,21 @@
+ /**
+  * @file job_list_view.c
+- * @brief Liste de jobs (file / historique) (À IMPLÉMENTER).
++ * @brief Liste de jobs (file d'attente ou historique), phase 7. Thread GTK uniquement.
+  *
+- * Indications :
+- *  - racine : GtkBox verticale [GtkLabel titre + GtkScrolledWindow(GtkListBox)] ;
+- *  - une ligne = GtkBox horizontale de labels : #id, owner, titre, pages, priorité
+- *    (classe CSS "prio-high" / "prio-low"), attente ; en mode QUEUE un bouton
+- *    « ✕ » dont le callback appelle server_cancel_job(view->server, id) ;
+- *  - stocker l'id dans le bouton : g_object_set_data(G_OBJECT(btn), "job-id",
+- *    GUINT_TO_POINTER(...)) ; attention, job_id_t est 64 bits : préférer un
+- *    petit struct alloué + g_object_set_data_full(..., g_free) ;
+- *  - vider la liste : gtk_list_box_remove_all() (GTK >= 4.12).
++ * La liste est reconstruite à partir du snapshot, mais SEULEMENT quand son
++ * contenu affiché change : une « signature » (hash FNV-1a des ids, états,
++ * priorités, pages et attente à la seconde près) est comparée à celle du tick
++ * précédent. Au repos, un tick à 10 Hz ne coûte donc presque rien.
++ *
++ * La vue ne garde aucun pointeur vers un job : le bouton Annuler ne connaît
++ * que l'id (copié dans un petit bloc alloué, libéré avec le bouton).
+  */
+ #include "gui/job_list_view.h"
+ 
++#include <inttypes.h>
++#include <stdio.h>
++#include <stdlib.h>
++
+ #include "util/log.h"
+ #include "util/time_utils.h"
+ 
+@@ -24,37 +26,261 @@ struct job_list_view {
+     GtkLabel *title_label;    /**< "File d'attente (3 / 16)". */
+     GtkListBox *list;         /**< Lignes. */
+     uint64_t last_signature;  /**< Hash du dernier contenu affiché (éviter les reconstructions). */
++    bool has_signature;
++    char title[64];
+ };
+ 
++/* ------------------------------------------------------------------------- */
++/*  Signature du contenu                                                      */
++/* ------------------------------------------------------------------------- */
++
++static uint64_t fnv1a_mix(uint64_t hash, uint64_t value)
++{
++    for (int i = 0; i < 8; ++i) {
++        hash ^= (value >> (i * 8)) & 0xFFu;
++        hash *= 1099511628211ull;
++    }
++    return hash;
++}
++
++static uint64_t compute_signature(const job_list_view_t *view, const job_snapshot_t *jobs,
++                                  size_t count, size_t capacity, uint64_t now_ms)
++{
++    uint64_t h = fnv1a_mix(1469598103934665603ull, count);
++    h = fnv1a_mix(h, capacity);
++    for (size_t i = 0; i < count; ++i) {
++        h = fnv1a_mix(h, jobs[i].id);
++        h = fnv1a_mix(h, (uint64_t)jobs[i].state);
++        h = fnv1a_mix(h, (uint64_t)jobs[i].priority);
++        h = fnv1a_mix(h, jobs[i].pages_printed);
++        if (view->mode == JOB_LIST_MODE_QUEUE) {
++            /* L'attente change en continu : on l'arrondit à la seconde. */
++            h = fnv1a_mix(h, job_snapshot_wait_ms(&jobs[i], now_ms) / 1000u);
++        }
++    }
++    return h;
++}
++
++/* ------------------------------------------------------------------------- */
++/*  Construction des lignes                                                   */
++/* ------------------------------------------------------------------------- */
++
++/** Une « cellule » : label aligné à gauche, largeur fixe ou extensible. */
++static GtkWidget *make_cell(const char *text, int width_chars, gboolean expand,
++                            const char *css_class)
++{
++    GtkWidget *label = gtk_label_new(text);
++    gtk_label_set_xalign(GTK_LABEL(label), 0.0f);
++    if (width_chars > 0) {
++        gtk_label_set_width_chars(GTK_LABEL(label), width_chars);
++    }
++    if (expand) {
++        gtk_widget_set_hexpand(label, TRUE);
++        gtk_label_set_ellipsize(GTK_LABEL(label), PANGO_ELLIPSIZE_END);
++    }
++    if (css_class != NULL) {
++        gtk_widget_add_css_class(label, css_class);
++    }
++    return label;
++}
++
++static const char *priority_css(job_priority_t priority)
++{
++    switch (priority) {
++    case JOB_PRIORITY_HIGH:
++        return "prio-high";
++    case JOB_PRIORITY_LOW:
++        return "prio-low";
++    case JOB_PRIORITY_NORMAL:
++    case JOB_PRIORITY_COUNT:
++        break;
++    }
++    return NULL;
++}
++
++static const char *state_css(job_state_t state)
++{
++    switch (state) {
++    case JOB_STATE_DONE:
++        return "job-done";
++    case JOB_STATE_CANCELLED:
++        return "job-cancelled";
++    case JOB_STATE_FAILED:
++        return "job-failed";
++    case JOB_STATE_CREATED:
++    case JOB_STATE_QUEUED:
++    case JOB_STATE_PRINTING:
++        break;
++    }
++    return NULL;
++}
++
++static void on_cancel_clicked(GtkButton *button, gpointer user_data)
++{
++    job_list_view_t *view = user_data;
++    const job_id_t *id = g_object_get_data(G_OBJECT(button), "job-id");
++    if (id == NULL) {
++        return;
++    }
++    /* Non bloquant : server_cancel_job ne fait que prendre des verrous courts. */
++    pq_status_t st = server_cancel_job(view->server, *id);
++    if (st != PQ_OK) {
++        LOG_INFO("annulation du job #%" PRIu64 " impossible : %s", *id, pq_status_str(st));
++    }
++    gtk_widget_set_sensitive(GTK_WIDGET(button), FALSE);
++}
++
++/** Libellé de priorité, avec une flèche si l'aging l'a fait monter. */
++static void format_priority(const job_snapshot_t *job, char *buf, size_t size)
++{
++    if (job->priority < job->initial_priority) {
++        snprintf(buf, size, "%s ↑", job_priority_str(job->priority));
++    } else {
++        snprintf(buf, size, "%s", job_priority_str(job->priority));
++    }
++}
++
++static GtkWidget *make_queue_row(job_list_view_t *view, const job_snapshot_t *job,
++                                 uint64_t now_ms)
++{
++    char id[24], pages[24], prio[32], wait[32];
++    snprintf(id, sizeof id, "#%" PRIu64, job->id);
++    snprintf(pages, sizeof pages, "%u p.", job->pages);
++    format_priority(job, prio, sizeof prio);
++    time_format_duration(job_snapshot_wait_ms(job, now_ms), wait, sizeof wait);
++
++    GtkWidget *row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 12);
++    gtk_box_append(GTK_BOX(row), make_cell(id, 5, FALSE, "mono"));
++    gtk_box_append(GTK_BOX(row), make_cell(job->owner, 8, FALSE, NULL));
++    gtk_box_append(GTK_BOX(row), make_cell(job->title, 0, TRUE, NULL));
++    gtk_box_append(GTK_BOX(row), make_cell(pages, 7, FALSE, "mono"));
++    GtkWidget *prio_cell = make_cell(prio, 9, FALSE, priority_css(job->priority));
++    if (job->priority < job->initial_priority) {
++        char tip[64];
++        snprintf(tip, sizeof tip, "promu par aging (priorité demandée : %s)",
++                 job_priority_str(job->initial_priority));
++        gtk_widget_set_tooltip_text(prio_cell, tip);
++    }
++    gtk_box_append(GTK_BOX(row), prio_cell);
++    gtk_box_append(GTK_BOX(row), make_cell(wait, 9, FALSE, "mono"));
++
++    GtkWidget *cancel = gtk_button_new_with_label("Annuler");
++    gtk_widget_add_css_class(cancel, "flat");
++    job_id_t *id_copy = g_new(job_id_t, 1);
++    *id_copy = job->id;
++    g_object_set_data_full(G_OBJECT(cancel), "job-id", id_copy, g_free);
++    g_signal_connect(cancel, "clicked", G_CALLBACK(on_cancel_clicked), view);
++    gtk_box_append(GTK_BOX(row), cancel);
++    return row;
++}
++
++static GtkWidget *make_history_row(const job_snapshot_t *job)
++{
++    char id[24], pages[32], wait[32], print[32], durations[96];
++    snprintf(id, sizeof id, "#%" PRIu64, job->id);
++    snprintf(pages, sizeof pages, "%u/%u p.", job->pages_printed, job->pages);
++    if (job->started_at_ms != 0) {
++        time_format_duration(job_snapshot_wait_ms(job, job->started_at_ms), wait, sizeof wait);
++        time_format_duration(job->finished_at_ms - job->started_at_ms, print, sizeof print);
++        snprintf(durations, sizeof durations, "attente %s, impression %s", wait, print);
++    } else {
++        snprintf(durations, sizeof durations, "jamais imprimé");
++    }
++
++    GtkWidget *row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 12);
++    gtk_box_append(GTK_BOX(row), make_cell(id, 5, FALSE, "mono"));
++    gtk_box_append(GTK_BOX(row), make_cell(job->owner, 8, FALSE, NULL));
++    gtk_box_append(GTK_BOX(row), make_cell(job->title, 0, TRUE, NULL));
++    gtk_box_append(GTK_BOX(row), make_cell(pages, 9, FALSE, "mono"));
++    gtk_box_append(GTK_BOX(row), make_cell(job_state_str(job->state), 9, FALSE,
++                                           state_css(job->state)));
++    gtk_box_append(GTK_BOX(row), make_cell(durations, 30, FALSE, "dim"));
++    return row;
++}
++
++/* ------------------------------------------------------------------------- */
++/*  API publique                                                              */
++/* ------------------------------------------------------------------------- */
++
+ job_list_view_t *job_list_view_create(job_list_mode_t mode, const char *title,
+                                       print_server_t *server)
+ {
+-    /* TODO */
+-    PQ_UNUSED(mode);
+-    PQ_UNUSED(title);
+-    PQ_UNUSED(server);
+-    return NULL;
++    job_list_view_t *view = calloc(1, sizeof *view);
++    if (view == NULL) {
++        return NULL;
++    }
++    view->mode = mode;
++    view->server = server;
++    pq_strlcpy(view->title, sizeof view->title, title != NULL ? title : "");
++
++    GtkWidget *title_label = gtk_label_new(view->title);
++    gtk_label_set_xalign(GTK_LABEL(title_label), 0.0f);
++    gtk_widget_add_css_class(title_label, "section-title");
++    view->title_label = GTK_LABEL(title_label);
++
++    GtkWidget *list = gtk_list_box_new();
++    gtk_list_box_set_selection_mode(GTK_LIST_BOX(list), GTK_SELECTION_NONE);
++    gtk_widget_add_css_class(list, "boxed-list");
++    GtkWidget *placeholder =
++        gtk_label_new(mode == JOB_LIST_MODE_QUEUE ? "File vide" : "Aucun job terminé");
++    gtk_widget_add_css_class(placeholder, "dim");
++    gtk_widget_set_margin_top(placeholder, 12);
++    gtk_widget_set_margin_bottom(placeholder, 12);
++    gtk_list_box_set_placeholder(GTK_LIST_BOX(list), placeholder);
++    view->list = GTK_LIST_BOX(list);
++
++    GtkWidget *scrolled = gtk_scrolled_window_new();
++    gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(scrolled), GTK_POLICY_NEVER,
++                                   GTK_POLICY_AUTOMATIC);
++    gtk_scrolled_window_set_child(GTK_SCROLLED_WINDOW(scrolled), list);
++    gtk_widget_set_vexpand(scrolled, TRUE);
++
++    view->root = gtk_box_new(GTK_ORIENTATION_VERTICAL, 4);
++    gtk_box_append(GTK_BOX(view->root), title_label);
++    gtk_box_append(GTK_BOX(view->root), scrolled);
++    return view;
+ }
+ 
+ void job_list_view_free(job_list_view_t *view)
+ {
+-    /* TODO: free(view) : ne pas détruire root (appartient au parent). */
+-    PQ_UNUSED(view);
++    free(view); /* root appartient au parent GTK */
+ }
+ 
+ GtkWidget *job_list_view_get_widget(job_list_view_t *view)
+ {
+-    /* TODO */
+-    PQ_UNUSED(view);
+-    return NULL;
++    return view != NULL ? view->root : NULL;
+ }
+ 
+ void job_list_view_update(job_list_view_t *view, const job_snapshot_t *jobs, size_t count,
+                           size_t capacity)
+ {
+-    /* TODO */
+-    PQ_UNUSED(view);
+-    PQ_UNUSED(jobs);
+-    PQ_UNUSED(count);
+-    PQ_UNUSED(capacity);
++    if (view == NULL || (jobs == NULL && count > 0)) {
++        return;
++    }
++    uint64_t now = time_now_ms();
++    uint64_t signature = compute_signature(view, jobs, count, capacity, now);
++    if (view->has_signature && signature == view->last_signature) {
++        return; /* rien de visible n'a changé */
++    }
++    view->last_signature = signature;
++    view->has_signature = true;
++
++    char title[96];
++    if (view->mode == JOB_LIST_MODE_QUEUE) {
++        snprintf(title, sizeof title, "%s (%zu / %zu)", view->title, count, capacity);
++    } else {
++        snprintf(title, sizeof title, "%s (%zu derniers)", view->title, count);
++    }
++    gtk_label_set_text(view->title_label, title);
++
++    gtk_list_box_remove_all(view->list);
++    for (size_t i = 0; i < count; ++i) {
++        GtkWidget *row = view->mode == JOB_LIST_MODE_QUEUE ? make_queue_row(view, &jobs[i], now)
++                                                           : make_history_row(&jobs[i]);
++        gtk_widget_set_margin_start(row, 8);
++        gtk_widget_set_margin_end(row, 8);
++        gtk_widget_set_margin_top(row, 2);
++        gtk_widget_set_margin_bottom(row, 2);
++        gtk_list_box_append(view->list, row);
++    }
+ }
+diff --git a/src/gui/log_view.c b/src/gui/log_view.c
+index 0f0470f..c558fe2 100644
+--- a/src/gui/log_view.c
++++ b/src/gui/log_view.c
+@@ -1,17 +1,32 @@
+ /**
+  * @file log_view.c
+- * @brief Vue des logs (À IMPLÉMENTER).
++ * @brief Console de logs temps réel (phase 7). Thread GTK uniquement.
+  *
+- * Indications :
+- *  - gtk_text_buffer_create_tag(buffer, "WARN", "foreground", "#c88a00", NULL)
+- *    pour chaque niveau ; gtk_text_buffer_insert_with_tags_by_name ;
+- *  - auto-scroll : gtk_text_view_scroll_to_mark sur une GtkTextMark de fin ;
+- *  - au-delà de max_lines : supprimer de la ligne 0 à la ligne (n - max_lines).
++ * Alimentée par le timer de app.c avec les lignes retirées du log_ring : les
++ * workers n'appellent JAMAIS cette vue. Le buffer est borné à max_lines pour
++ * que la mémoire et le coût de rendu restent constants sur une longue démo.
+  */
+ #include "gui/log_view.h"
+ 
++#include <stdlib.h>
++
++/** Une étiquette de couleur par niveau (INFO garde la couleur du thème). */
++typedef struct level_tag {
++    log_level_t level;
++    const char *foreground;
++    int weight; /**< PANGO_WEIGHT_* */
++} level_tag_t;
++
++static const level_tag_t LEVEL_TAGS[] = {
++    {LOG_LEVEL_TRACE, "#8a8a8a", PANGO_WEIGHT_NORMAL},
++    {LOG_LEVEL_DEBUG, "#2a8a9a", PANGO_WEIGHT_NORMAL},
++    {LOG_LEVEL_WARN, "#c88a00", PANGO_WEIGHT_NORMAL},
++    {LOG_LEVEL_ERROR, "#d0362a", PANGO_WEIGHT_BOLD},
++    {LOG_LEVEL_FATAL, "#d0362a", PANGO_WEIGHT_HEAVY},
++};
++
+ struct log_view {
+-    GtkWidget *root;          /**< GtkScrolledWindow. */
++    GtkWidget *root;          /**< Box : titre + GtkScrolledWindow. */
+     GtkTextView *text_view;
+     GtkTextBuffer *buffer;
+     GtkTextMark *end_mark;    /**< Pour l'auto-scroll. */
+@@ -21,34 +36,103 @@ struct log_view {
+ 
+ log_view_t *log_view_create(size_t max_lines)
+ {
+-    /* TODO */
+-    PQ_UNUSED(max_lines);
+-    return NULL;
++    log_view_t *view = calloc(1, sizeof *view);
++    if (view == NULL) {
++        return NULL;
++    }
++    view->max_lines = max_lines > 0 ? max_lines : 1000;
++
++    GtkWidget *text = gtk_text_view_new();
++    view->text_view = GTK_TEXT_VIEW(text);
++    gtk_text_view_set_editable(view->text_view, FALSE);
++    gtk_text_view_set_cursor_visible(view->text_view, FALSE);
++    gtk_text_view_set_monospace(view->text_view, TRUE);
++    gtk_text_view_set_wrap_mode(view->text_view, GTK_WRAP_WORD_CHAR);
++    gtk_text_view_set_left_margin(view->text_view, 6);
++    view->buffer = gtk_text_view_get_buffer(view->text_view);
++
++    for (size_t i = 0; i < G_N_ELEMENTS(LEVEL_TAGS); ++i) {
++        gtk_text_buffer_create_tag(view->buffer, log_level_str(LEVEL_TAGS[i].level), "foreground",
++                                   LEVEL_TAGS[i].foreground, "weight", LEVEL_TAGS[i].weight, NULL);
++    }
++
++    /* Marque à gravité droite : elle reste en fin de buffer après chaque insertion. */
++    GtkTextIter end;
++    gtk_text_buffer_get_end_iter(view->buffer, &end);
++    view->end_mark = gtk_text_buffer_create_mark(view->buffer, "end", &end, FALSE);
++
++    GtkWidget *scrolled = gtk_scrolled_window_new();
++    gtk_scrolled_window_set_child(GTK_SCROLLED_WINDOW(scrolled), text);
++    gtk_widget_set_vexpand(scrolled, TRUE);
++
++    GtkWidget *title = gtk_label_new("Journal (logs de tous les threads)");
++    gtk_label_set_xalign(GTK_LABEL(title), 0.0f);
++    gtk_widget_add_css_class(title, "section-title");
++
++    view->root = gtk_box_new(GTK_ORIENTATION_VERTICAL, 4);
++    gtk_box_append(GTK_BOX(view->root), title);
++    gtk_box_append(GTK_BOX(view->root), scrolled);
++    return view;
+ }
+ 
+ void log_view_free(log_view_t *view)
+ {
+-    /* TODO */
+-    PQ_UNUSED(view);
++    free(view); /* widgets détruits par leur parent GTK */
+ }
+ 
+ GtkWidget *log_view_get_widget(log_view_t *view)
+ {
+-    /* TODO */
+-    PQ_UNUSED(view);
+-    return NULL;
++    return view != NULL ? view->root : NULL;
++}
++
++static const char *tag_for_level(log_level_t level)
++{
++    for (size_t i = 0; i < G_N_ELEMENTS(LEVEL_TAGS); ++i) {
++        if (LEVEL_TAGS[i].level == level) {
++            return log_level_str(level);
++        }
++    }
++    return NULL; /* INFO : couleur du thème */
+ }
+ 
+ void log_view_append(log_view_t *view, const log_ring_entry_t *entries, size_t count)
+ {
+-    /* TODO */
+-    PQ_UNUSED(view);
+-    PQ_UNUSED(entries);
+-    PQ_UNUSED(count);
++    if (view == NULL || entries == NULL || count == 0) {
++        return;
++    }
++    GtkTextIter end;
++    for (size_t i = 0; i < count; ++i) {
++        gtk_text_buffer_get_end_iter(view->buffer, &end);
++        const char *tag = tag_for_level(entries[i].level);
++        if (tag != NULL) {
++            gtk_text_buffer_insert_with_tags_by_name(view->buffer, &end, entries[i].text, -1, tag,
++                                                     NULL);
++        } else {
++            gtk_text_buffer_insert(view->buffer, &end, entries[i].text, -1);
++        }
++        gtk_text_buffer_get_end_iter(view->buffer, &end);
++        gtk_text_buffer_insert(view->buffer, &end, "\n", 1);
++        view->line_count++;
++    }
++
++    /* Borne : on supprime les plus anciennes lignes en un seul appel. */
++    if (view->line_count > view->max_lines) {
++        size_t excess = view->line_count - view->max_lines;
++        GtkTextIter start, cut;
++        gtk_text_buffer_get_start_iter(view->buffer, &start);
++        gtk_text_buffer_get_iter_at_line(view->buffer, &cut, (int)excess);
++        gtk_text_buffer_delete(view->buffer, &start, &cut);
++        view->line_count = view->max_lines;
++    }
++
++    gtk_text_view_scroll_to_mark(view->text_view, view->end_mark, 0.0, FALSE, 0.0, 1.0);
+ }
+ 
+ void log_view_clear(log_view_t *view)
+ {
+-    /* TODO */
+-    PQ_UNUSED(view);
++    if (view == NULL) {
++        return;
++    }
++    gtk_text_buffer_set_text(view->buffer, "", 0);
++    view->line_count = 0;
+ }
+diff --git a/src/gui/main_window.c b/src/gui/main_window.c
+index b82aa70..fcf535b 100644
+--- a/src/gui/main_window.c
++++ b/src/gui/main_window.c
+@@ -1,21 +1,45 @@
+ /**
+  * @file main_window.c
+- * @brief Fenêtre principale (À IMPLÉMENTER).
++ * @brief Fenêtre principale (phase 7). Thread GTK uniquement.
+  *
+- * Indications :
+- *  - gtk_application_window_new(app) ; gtk_window_set_default_size(1200, 800) ;
+- *  - GtkPaned pour les séparations redimensionnables ;
+- *  - bouton « Nouveau job » -> submit_dialog_present(window, server) ;
+- *  - g_signal_connect(window, "destroy", on_destroy, mw) -> libère les sous-vues + free(mw) ;
+- *  - style : un fichier CSS embarqué (GtkCssProvider) pour colorer priorités/états.
++ * Assemble les vues (imprimantes, file, historique, logs) et relaie les
++ * actions vers le serveur. Ne contient aucune logique de concurrence : elle
++ * ne lit que des snapshots (copies) et n'appelle que l'API thread-safe du
++ * serveur, avec des opérations non bloquantes.
+  */
+ #include "gui/main_window.h"
+ 
++#include <stdio.h>
++#include <stdlib.h>
++
+ #include "gui/job_list_view.h"
+ #include "gui/log_view.h"
+ #include "gui/printer_panel.h"
+ #include "gui/submit_dialog.h"
+ #include "util/log.h"
++#include "util/time_utils.h"
++
++/** Lignes conservées dans la vue des logs. */
++#define MAIN_WINDOW_LOG_LINES 2000
++
++/** Feuille de style embarquée : couleurs par priorité et par état. */
++static const char APP_CSS[] =
++    ".stats-bar { padding: 6px 12px; }\n"
++    ".section-title { font-weight: bold; margin-top: 4px; }\n"
++    ".printer-card { padding: 8px; }\n"
++    ".printer-name { font-weight: bold; }\n"
++    ".mono { font-family: monospace; }\n"
++    ".dim { opacity: 0.65; }\n"
++    ".prio-high { color: #d0362a; font-weight: bold; }\n"
++    ".prio-low { opacity: 0.65; }\n"
++    ".state-idle { opacity: 0.65; }\n"
++    ".state-printing { color: #2e7d32; font-weight: bold; }\n"
++    ".state-paused { color: #c88a00; font-weight: bold; }\n"
++    ".state-stopped { color: #d0362a; }\n"
++    ".job-done { color: #2e7d32; }\n"
++    ".job-cancelled { color: #c88a00; }\n"
++    ".job-failed { color: #d0362a; }\n"
++    ".error-text { color: #d0362a; }\n";
+ 
+ struct main_window {
+     GtkWindow *window;           /**< Possédée par GTK (détruite à la fermeture). */
+@@ -28,34 +52,194 @@ struct main_window {
+     log_view_t *logs;            /**< Possédé. */
+ };
+ 
++/** Installe la feuille de style une seule fois pour tout l'écran. */
++static void install_css(void)
++{
++    static bool installed = false;
++    if (installed) {
++        return;
++    }
++    GtkCssProvider *provider = gtk_css_provider_new();
++    gtk_css_provider_load_from_string(provider, APP_CSS);
++    gtk_style_context_add_provider_for_display(gdk_display_get_default(),
++                                               GTK_STYLE_PROVIDER(provider),
++                                               GTK_STYLE_PROVIDER_PRIORITY_APPLICATION);
++    g_object_unref(provider);
++    installed = true;
++}
++
++static void on_new_job_clicked(GtkButton *button, gpointer user_data)
++{
++    (void)button;
++    main_window_t *mw = user_data;
++    submit_dialog_present(mw->window, mw->server);
++}
++
++/** La GtkWindow est détruite : on libère nos structures (pas les widgets). */
++static void on_window_destroy(GtkWidget *widget, gpointer user_data)
++{
++    (void)widget;
++    main_window_t *mw = user_data;
++    printer_panel_free(mw->printers);
++    job_list_view_free(mw->queue_view);
++    job_list_view_free(mw->history_view);
++    log_view_free(mw->logs);
++    free(mw);
++}
++
++static GtkWidget *scrolled(GtkWidget *child)
++{
++    GtkWidget *sw = gtk_scrolled_window_new();
++    gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(sw), GTK_POLICY_NEVER,
++                                   GTK_POLICY_AUTOMATIC);
++    gtk_scrolled_window_set_child(GTK_SCROLLED_WINDOW(sw), child);
++    return sw;
++}
++
++static void set_margins(GtkWidget *widget, int margin)
++{
++    gtk_widget_set_margin_start(widget, margin);
++    gtk_widget_set_margin_end(widget, margin);
++    gtk_widget_set_margin_top(widget, margin);
++    gtk_widget_set_margin_bottom(widget, margin);
++}
++
+ main_window_t *main_window_create(GtkApplication *app, print_server_t *server)
+ {
+-    /* TODO */
+-    PQ_UNUSED(app);
+-    PQ_UNUSED(server);
+-    return NULL;
++    main_window_t *mw = calloc(1, sizeof *mw);
++    if (mw == NULL) {
++        return NULL;
++    }
++    mw->server = server;
++    install_css();
++
++    server_snapshot_t *probe = server_snapshot_alloc();
++    size_t printer_count = 0;
++    if (probe != NULL) {
++        server_get_snapshot(server, probe);
++        printer_count = probe->printer_count;
++        server_snapshot_free(probe);
++    }
++
++    mw->printers = printer_panel_create(server, printer_count);
++    mw->queue_view = job_list_view_create(JOB_LIST_MODE_QUEUE, "File d'attente", server);
++    mw->history_view = job_list_view_create(JOB_LIST_MODE_HISTORY, "Historique", server);
++    mw->logs = log_view_create(MAIN_WINDOW_LOG_LINES);
++    if (mw->printers == NULL || mw->queue_view == NULL || mw->history_view == NULL ||
++        mw->logs == NULL) {
++        printer_panel_free(mw->printers);
++        job_list_view_free(mw->queue_view);
++        job_list_view_free(mw->history_view);
++        log_view_free(mw->logs);
++        free(mw);
++        return NULL;
++    }
++
++    /* --- Fenêtre et barre de titre --- */
++    GtkWidget *window = gtk_application_window_new(app);
++    mw->window = GTK_WINDOW(window);
++    gtk_window_set_title(mw->window, "printq : serveur d'impression multi-thread");
++    gtk_window_set_default_size(mw->window, 1280, 820);
++
++    GtkWidget *header = gtk_header_bar_new();
++    GtkWidget *new_job = gtk_button_new_with_label("Nouveau job");
++    gtk_widget_add_css_class(new_job, "suggested-action");
++    g_signal_connect(new_job, "clicked", G_CALLBACK(on_new_job_clicked), mw);
++    gtk_header_bar_pack_start(GTK_HEADER_BAR(header), new_job);
++    GtkWidget *phase = gtk_label_new("");
++    mw->phase_label = GTK_LABEL(phase);
++    gtk_header_bar_pack_end(GTK_HEADER_BAR(header), phase);
++    gtk_window_set_titlebar(mw->window, header);
++
++    /* --- Barre de statistiques --- */
++    GtkWidget *stats = gtk_label_new("");
++    gtk_label_set_xalign(GTK_LABEL(stats), 0.0f);
++    gtk_label_set_wrap(GTK_LABEL(stats), TRUE);
++    gtk_widget_add_css_class(stats, "stats-bar");
++    mw->stats_label = GTK_LABEL(stats);
++
++    /* --- Zone centrale : imprimantes | (file / historique) --- */
++    GtkWidget *printers = scrolled(printer_panel_get_widget(mw->printers));
++    set_margins(printer_panel_get_widget(mw->printers), 8);
++
++    GtkWidget *lists = gtk_paned_new(GTK_ORIENTATION_VERTICAL);
++    GtkWidget *queue = job_list_view_get_widget(mw->queue_view);
++    GtkWidget *history = job_list_view_get_widget(mw->history_view);
++    set_margins(queue, 8);
++    set_margins(history, 8);
++    gtk_paned_set_start_child(GTK_PANED(lists), queue);
++    gtk_paned_set_end_child(GTK_PANED(lists), history);
++    gtk_paned_set_position(GTK_PANED(lists), 300);
++
++    GtkWidget *center = gtk_paned_new(GTK_ORIENTATION_HORIZONTAL);
++    gtk_paned_set_start_child(GTK_PANED(center), printers);
++    gtk_paned_set_end_child(GTK_PANED(center), lists);
++    gtk_paned_set_shrink_start_child(GTK_PANED(center), FALSE);
++    gtk_paned_set_position(GTK_PANED(center), 420);
++
++    /* --- Logs en bas --- */
++    GtkWidget *logs = log_view_get_widget(mw->logs);
++    set_margins(logs, 8);
++    GtkWidget *outer = gtk_paned_new(GTK_ORIENTATION_VERTICAL);
++    gtk_paned_set_start_child(GTK_PANED(outer), center);
++    gtk_paned_set_end_child(GTK_PANED(outer), logs);
++    gtk_paned_set_position(GTK_PANED(outer), 540);
++    gtk_widget_set_vexpand(outer, TRUE);
++
++    GtkWidget *root = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
++    gtk_box_append(GTK_BOX(root), stats);
++    gtk_box_append(GTK_BOX(root), outer);
++    gtk_window_set_child(mw->window, root);
++
++    g_signal_connect(window, "destroy", G_CALLBACK(on_window_destroy), mw);
++    return mw;
+ }
+ 
+ GtkWindow *main_window_get_window(main_window_t *window)
+ {
+-    /* TODO */
+-    PQ_UNUSED(window);
+-    return NULL;
++    return window != NULL ? window->window : NULL;
+ }
+ 
+ void main_window_update(main_window_t *window, const server_snapshot_t *snapshot)
+ {
+-    /* TODO: phase_label, stats_label (time_format_duration), printer_panel_update,
+-     *       job_list_view_update(queue_view, snapshot->queued, ...),
+-     *       job_list_view_update(history_view, snapshot->history, ...). */
+-    PQ_UNUSED(window);
+-    PQ_UNUSED(snapshot);
++    if (window == NULL || snapshot == NULL) {
++        return;
++    }
++    char text[512];
++    snprintf(text, sizeof text, "Serveur : %s", server_phase_str(snapshot->phase));
++    gtk_label_set_text(window->phase_label, text);
++
++    const stats_snapshot_t *st = &snapshot->stats;
++    size_t clients_active = 0;
++    for (size_t i = 0; i < snapshot->client_count; ++i) {
++        if (snapshot->clients[i].running) {
++            clients_active++;
++        }
++    }
++    char avg_wait[32], max_wait[32];
++    time_format_duration((uint64_t)st->avg_wait_ms, avg_wait, sizeof avg_wait);
++    time_format_duration(st->max_wait_ms, max_wait, sizeof max_wait);
++    snprintf(text, sizeof text,
++             "Soumis %llu · Terminés %llu · Annulés %llu · Échecs %llu · Refusés %llu · "
++             "Pages %llu · Attente moy. %s (max %s) · Débit %.1f jobs/min · "
++             "Pic de file %zu/%zu · Promotions %llu · Clients actifs %zu/%zu",
++             (unsigned long long)st->jobs_submitted, (unsigned long long)st->jobs_completed,
++             (unsigned long long)st->jobs_cancelled, (unsigned long long)st->jobs_failed,
++             (unsigned long long)st->jobs_rejected, (unsigned long long)st->pages_printed,
++             avg_wait, max_wait, st->jobs_per_minute, st->queue_peak, snapshot->queue_capacity,
++             (unsigned long long)st->jobs_promoted, clients_active, snapshot->client_count);
++    gtk_label_set_text(window->stats_label, text);
++
++    printer_panel_update(window->printers, snapshot->printers, snapshot->printer_count);
++    job_list_view_update(window->queue_view, snapshot->queued, snapshot->queued_count,
++                         snapshot->queue_capacity);
++    job_list_view_update(window->history_view, snapshot->history, snapshot->history_count, 0);
+ }
+ 
+ void main_window_append_logs(main_window_t *window, const log_ring_entry_t *entries, size_t count)
+ {
+-    /* TODO: log_view_append(window->logs, entries, count). */
+-    PQ_UNUSED(window);
+-    PQ_UNUSED(entries);
+-    PQ_UNUSED(count);
++    if (window == NULL) {
++        return;
++    }
++    log_view_append(window->logs, entries, count);
+ }
+diff --git a/src/gui/printer_panel.c b/src/gui/printer_panel.c
+index d5ef08f..318edad 100644
+--- a/src/gui/printer_panel.c
++++ b/src/gui/printer_panel.c
+@@ -1,26 +1,33 @@
+ /**
+  * @file printer_panel.c
+- * @brief Cartes imprimantes (À IMPLÉMENTER).
++ * @brief Cartes des imprimantes (phase 7). Thread GTK uniquement.
+  *
+- * Indications :
+- *  - GtkFlowBox ou GtkBox verticale de GtkFrame ;
+- *  - bouton pause : callback qui lit l'indice (g_object_set_data) et appelle
+- *    server_pause_printer / server_resume_printer selon l'état AFFICHÉ ;
+- *  - gtk_progress_bar_set_fraction((double)pages_printed / pages) ;
+- *  - gtk_widget_add_css_class / remove_css_class pour l'état (idle/printing/paused).
++ * Le nombre d'imprimantes est fixe : les cartes sont construites UNE fois,
++ * puis seulement mises à jour à chaque tick (texte, barre de progression,
++ * classe CSS d'état). Aucune reconstruction de widgets.
++ *
++ * Le bouton Pause/Reprendre agit selon l'état AFFICHÉ au dernier tick. Si
++ * l'état réel a changé entre-temps, le tick suivant corrige l'affichage :
++ * printer_pause et printer_resume sont idempotents, donc sans danger.
+  */
+ #include "gui/printer_panel.h"
+ 
++#include <inttypes.h>
++#include <stdio.h>
++#include <stdlib.h>
++
+ #include "util/log.h"
+ 
+ /** Widgets d'une carte. */
+ typedef struct printer_card {
+     GtkWidget *frame;
++    GtkLabel *name_label;
+     GtkLabel *state_label;
+     GtkLabel *job_label;
+     GtkProgressBar *progress;
+     GtkButton *pause_button;
+     GtkLabel *counters_label;
++    bool paused_shown; /**< État affiché au dernier tick (pilote le bouton). */
+ } printer_card_t;
+ 
+ struct printer_panel {
+@@ -30,32 +37,151 @@ struct printer_panel {
+     size_t count;
+ };
+ 
++static const char *const STATE_CLASSES[] = {"state-idle", "state-printing", "state-paused",
++                                            "state-stopped"};
++
++static const char *state_class(printer_state_t state)
++{
++    switch (state) {
++    case PRINTER_STATE_IDLE:
++        return "state-idle";
++    case PRINTER_STATE_PRINTING:
++        return "state-printing";
++    case PRINTER_STATE_PAUSED:
++        return "state-paused";
++    case PRINTER_STATE_STOPPED:
++        return "state-stopped";
++    }
++    return "state-idle";
++}
++
++static void on_pause_clicked(GtkButton *button, gpointer user_data)
++{
++    printer_panel_t *panel = user_data;
++    int index = GPOINTER_TO_INT(g_object_get_data(G_OBJECT(button), "printer-index"));
++    if (index < 0 || (size_t)index >= panel->count) {
++        return;
++    }
++    if (panel->cards[index].paused_shown) {
++        server_resume_printer(panel->server, (size_t)index);
++    } else {
++        server_pause_printer(panel->server, (size_t)index);
++    }
++}
++
++static GtkLabel *add_label(GtkWidget *box, const char *text, const char *css_class)
++{
++    GtkWidget *label = gtk_label_new(text);
++    gtk_label_set_xalign(GTK_LABEL(label), 0.0f);
++    gtk_label_set_ellipsize(GTK_LABEL(label), PANGO_ELLIPSIZE_END);
++    if (css_class != NULL) {
++        gtk_widget_add_css_class(label, css_class);
++    }
++    gtk_box_append(GTK_BOX(box), label);
++    return GTK_LABEL(label);
++}
++
++static void build_card(printer_panel_t *panel, size_t index)
++{
++    printer_card_t *card = &panel->cards[index];
++
++    GtkWidget *header = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
++    card->name_label = add_label(header, "?", "printer-name");
++    card->state_label = add_label(header, "?", "state-idle");
++    gtk_widget_set_hexpand(GTK_WIDGET(card->state_label), TRUE);
++    GtkWidget *pause = gtk_button_new_with_label("Pause");
++    g_object_set_data(G_OBJECT(pause), "printer-index", GINT_TO_POINTER((int)index));
++    g_signal_connect(pause, "clicked", G_CALLBACK(on_pause_clicked), panel);
++    gtk_box_append(GTK_BOX(header), pause);
++    card->pause_button = GTK_BUTTON(pause);
++
++    GtkWidget *body = gtk_box_new(GTK_ORIENTATION_VERTICAL, 6);
++    gtk_widget_add_css_class(body, "printer-card");
++    gtk_box_append(GTK_BOX(body), header);
++    card->job_label = add_label(body, "aucun job", NULL);
++    GtkWidget *progress = gtk_progress_bar_new();
++    gtk_progress_bar_set_show_text(GTK_PROGRESS_BAR(progress), TRUE);
++    gtk_box_append(GTK_BOX(body), progress);
++    card->progress = GTK_PROGRESS_BAR(progress);
++    card->counters_label = add_label(body, "", "dim");
++
++    card->frame = gtk_frame_new(NULL);
++    gtk_frame_set_child(GTK_FRAME(card->frame), body);
++    gtk_box_append(GTK_BOX(panel->root), card->frame);
++}
++
+ printer_panel_t *printer_panel_create(print_server_t *server, size_t printer_count)
+ {
+-    /* TODO */
+-    PQ_UNUSED(server);
+-    PQ_UNUSED(printer_count);
+-    return NULL;
++    printer_panel_t *panel = calloc(1, sizeof *panel);
++    if (panel == NULL) {
++        return NULL;
++    }
++    panel->server = server;
++    panel->count = PQ_MIN(printer_count, (size_t)PQ_MAX_PRINTERS);
++
++    panel->root = gtk_box_new(GTK_ORIENTATION_VERTICAL, 8);
++    GtkWidget *title = gtk_label_new("Imprimantes (threads consommateurs)");
++    gtk_label_set_xalign(GTK_LABEL(title), 0.0f);
++    gtk_widget_add_css_class(title, "section-title");
++    gtk_box_append(GTK_BOX(panel->root), title);
++    for (size_t i = 0; i < panel->count; ++i) {
++        build_card(panel, i);
++    }
++    return panel;
+ }
+ 
+ void printer_panel_free(printer_panel_t *panel)
+ {
+-    /* TODO */
+-    PQ_UNUSED(panel);
++    free(panel); /* widgets détruits par leur parent GTK */
+ }
+ 
+ GtkWidget *printer_panel_get_widget(printer_panel_t *panel)
+ {
+-    /* TODO */
+-    PQ_UNUSED(panel);
+-    return NULL;
++    return panel != NULL ? panel->root : NULL;
++}
++
++static void update_card(printer_card_t *card, const printer_snapshot_t *p)
++{
++    gtk_label_set_text(card->name_label, p->name);
++
++    gtk_label_set_text(card->state_label, printer_state_str(p->state));
++    for (size_t i = 0; i < G_N_ELEMENTS(STATE_CLASSES); ++i) {
++        gtk_widget_remove_css_class(GTK_WIDGET(card->state_label), STATE_CLASSES[i]);
++    }
++    gtk_widget_add_css_class(GTK_WIDGET(card->state_label), state_class(p->state));
++
++    char text[160];
++    if (p->has_job) {
++        snprintf(text, sizeof text, "#%" PRIu64 "  %s · %s  (%s)", p->job.id, p->job.owner,
++                 p->job.title, job_priority_str(p->job.priority));
++        gtk_label_set_text(card->job_label, text);
++        double fraction = p->job.pages > 0 ? (double)p->job.pages_printed / p->job.pages : 0.0;
++        gtk_progress_bar_set_fraction(card->progress, fraction);
++        snprintf(text, sizeof text, "%u / %u pages", p->job.pages_printed, p->job.pages);
++        gtk_progress_bar_set_text(card->progress, text);
++    } else {
++        gtk_label_set_text(card->job_label, "aucun job");
++        gtk_progress_bar_set_fraction(card->progress, 0.0);
++        gtk_progress_bar_set_text(card->progress, "en attente de travail");
++    }
++
++    snprintf(text, sizeof text, "%u ms/page · %" PRIu64 " job(s) traité(s) · %" PRIu64 " page(s)",
++             p->ms_per_page, p->jobs_done, p->pages_printed);
++    gtk_label_set_text(card->counters_label, text);
++
++    card->paused_shown = p->state == PRINTER_STATE_PAUSED;
++    gtk_button_set_label(card->pause_button, card->paused_shown ? "Reprendre" : "Pause");
++    gtk_widget_set_sensitive(GTK_WIDGET(card->pause_button), p->state != PRINTER_STATE_STOPPED);
+ }
+ 
+ void printer_panel_update(printer_panel_t *panel, const printer_snapshot_t *printers,
+                           size_t count)
+ {
+-    /* TODO */
+-    PQ_UNUSED(panel);
+-    PQ_UNUSED(printers);
+-    PQ_UNUSED(count);
++    if (panel == NULL || printers == NULL) {
++        return;
++    }
++    size_t n = PQ_MIN(count, panel->count);
++    for (size_t i = 0; i < n; ++i) {
++        update_card(&panel->cards[i], &printers[i]);
++    }
+ }
+diff --git a/src/gui/submit_dialog.c b/src/gui/submit_dialog.c
+index 8825035..8496da7 100644
+--- a/src/gui/submit_dialog.c
++++ b/src/gui/submit_dialog.c
+@@ -1,19 +1,18 @@
+ /**
+  * @file submit_dialog.c
+- * @brief Soumission manuelle (À IMPLÉMENTER).
++ * @brief Fenêtre de soumission manuelle d'un job (phase 7). Thread GTK uniquement.
+  *
+- * Indications :
+- *  - champs : GtkEntry (utilisateur, défaut "gui"), GtkEntry (titre),
+- *    GtkSpinButton (pages 1..500), GtkDropDown (haute/normale/basse) ;
+- *  - bouton « Soumettre » : server_submit(server, ..., 0, &id) puis :
+- *      PQ_OK                 -> fermer la fenêtre ;
+- *      PQ_ERR_QUEUE_FULL     -> message « file pleine, réessayez » ;
+- *      PQ_ERR_QUOTA_EXCEEDED -> message quota ;
+- *    (pq_status_str pour le texte générique) ;
+- *  - le struct de contexte des callbacks est libéré au "destroy" de la fenêtre.
++ * Point d'exposé : la soumission depuis la GUI est NON BLOQUANTE
++ * (server_submit avec timeout_ms = 0). Si la file est pleine, on affiche
++ * l'erreur au lieu d'attendre : bloquer le thread GTK gèlerait toute
++ * l'interface, y compris le timer qui rafraîchit l'affichage.
+  */
+ #include "gui/submit_dialog.h"
+ 
++#include <inttypes.h>
++#include <stdlib.h>
++#include <string.h>
++
+ #include "util/log.h"
+ 
+ /** Contexte de la fenêtre (alloué à l'ouverture, libéré au "destroy"). */
+@@ -27,11 +26,151 @@ typedef struct submit_dialog {
+     GtkLabel *error_label;
+ } submit_dialog_t;
+ 
++/** Message lisible pour l'utilisateur selon le code d'erreur. */
++static const char *user_message(pq_status_t st)
++{
++    switch (st) {
++    case PQ_ERR_QUEUE_FULL:
++        return "File pleine : réessayez quand une imprimante aura libéré une place.";
++    case PQ_ERR_QUOTA_EXCEEDED:
++        return "Quota atteint : cet utilisateur a déjà trop de jobs en attente.";
++    case PQ_ERR_INVALID_STATE:
++    case PQ_ERR_QUEUE_CLOSED:
++        return "Le serveur ne prend plus de nouveaux jobs (arrêt en cours).";
++    case PQ_ERR_INVALID_ARG:
++        return "Paramètres invalides.";
++    default:
++        return pq_status_str(st);
++    }
++}
++
++static void show_error(submit_dialog_t *d, const char *message)
++{
++    gtk_label_set_text(d->error_label, message);
++    gtk_widget_set_visible(GTK_WIDGET(d->error_label), TRUE);
++}
++
++static void on_submit(GtkWidget *widget, gpointer user_data)
++{
++    (void)widget;
++    submit_dialog_t *d = user_data;
++    const char *owner = gtk_editable_get_text(GTK_EDITABLE(d->owner_entry));
++    const char *title = gtk_editable_get_text(GTK_EDITABLE(d->title_entry));
++    if (owner == NULL || owner[0] == '\0' || title == NULL || title[0] == '\0') {
++        show_error(d, "L'utilisateur et le nom du document sont obligatoires.");
++        return;
++    }
++    int pages = gtk_spin_button_get_value_as_int(d->pages_spin);
++    guint selected = gtk_drop_down_get_selected(d->priority_dropdown);
++    job_priority_t priority =
++        selected < JOB_PRIORITY_COUNT ? (job_priority_t)selected : JOB_PRIORITY_NORMAL;
++
++    job_id_t id = JOB_ID_INVALID;
++    pq_status_t st = server_submit(d->server, owner, title, (uint32_t)(pages > 0 ? pages : 1),
++                                   priority, 0 /* non bloquant */, &id);
++    if (st == PQ_OK) {
++        gtk_window_destroy(d->window); /* libère d via on_destroy */
++        return;
++    }
++    show_error(d, user_message(st));
++}
++
++static void on_cancel(GtkButton *button, gpointer user_data)
++{
++    (void)button;
++    submit_dialog_t *d = user_data;
++    gtk_window_destroy(d->window);
++}
++
++static void on_destroy(GtkWidget *widget, gpointer user_data)
++{
++    (void)widget;
++    free(user_data);
++}
++
++static GtkWidget *grid_label(const char *text)
++{
++    GtkWidget *label = gtk_label_new(text);
++    gtk_label_set_xalign(GTK_LABEL(label), 1.0f);
++    return label;
++}
++
+ void submit_dialog_present(GtkWindow *parent, print_server_t *server)
+ {
+-    /* TODO */
+-    PQ_UNUSED(parent);
+-    PQ_UNUSED(server);
+-    submit_dialog_t unused = {0};
+-    PQ_UNUSED(unused);
++    submit_dialog_t *d = calloc(1, sizeof *d);
++    if (d == NULL) {
++        return;
++    }
++    d->server = server;
++
++    GtkWidget *window = gtk_window_new();
++    d->window = GTK_WINDOW(window);
++    gtk_window_set_title(d->window, "Nouveau job d'impression");
++    gtk_window_set_transient_for(d->window, parent);
++    gtk_window_set_modal(d->window, TRUE);
++    gtk_window_set_resizable(d->window, FALSE);
++    g_signal_connect(window, "destroy", G_CALLBACK(on_destroy), d);
++
++    GtkWidget *owner = gtk_entry_new();
++    gtk_editable_set_text(GTK_EDITABLE(owner), "gui");
++    d->owner_entry = GTK_ENTRY(owner);
++
++    GtkWidget *title = gtk_entry_new();
++    gtk_editable_set_text(GTK_EDITABLE(title), "document.pdf");
++    d->title_entry = GTK_ENTRY(title);
++
++    GtkWidget *pages = gtk_spin_button_new_with_range(1, 500, 1);
++    gtk_spin_button_set_value(GTK_SPIN_BUTTON(pages), 5);
++    d->pages_spin = GTK_SPIN_BUTTON(pages);
++
++    /* L'ordre suit job_priority_t : l'indice sélectionné EST la priorité. */
++    static const char *const PRIORITIES[] = {"haute", "normale", "basse", NULL};
++    GtkWidget *priority = gtk_drop_down_new_from_strings(PRIORITIES);
++    gtk_drop_down_set_selected(GTK_DROP_DOWN(priority), JOB_PRIORITY_NORMAL);
++    d->priority_dropdown = GTK_DROP_DOWN(priority);
++
++    GtkWidget *error = gtk_label_new("");
++    gtk_widget_add_css_class(error, "error-text");
++    gtk_label_set_wrap(GTK_LABEL(error), TRUE);
++    gtk_widget_set_visible(error, FALSE);
++    d->error_label = GTK_LABEL(error);
++
++    GtkWidget *grid = gtk_grid_new();
++    gtk_grid_set_row_spacing(GTK_GRID(grid), 8);
++    gtk_grid_set_column_spacing(GTK_GRID(grid), 12);
++    gtk_grid_attach(GTK_GRID(grid), grid_label("Utilisateur"), 0, 0, 1, 1);
++    gtk_grid_attach(GTK_GRID(grid), owner, 1, 0, 1, 1);
++    gtk_grid_attach(GTK_GRID(grid), grid_label("Document"), 0, 1, 1, 1);
++    gtk_grid_attach(GTK_GRID(grid), title, 1, 1, 1, 1);
++    gtk_grid_attach(GTK_GRID(grid), grid_label("Pages"), 0, 2, 1, 1);
++    gtk_grid_attach(GTK_GRID(grid), pages, 1, 2, 1, 1);
++    gtk_grid_attach(GTK_GRID(grid), grid_label("Priorité"), 0, 3, 1, 1);
++    gtk_grid_attach(GTK_GRID(grid), priority, 1, 3, 1, 1);
++
++    GtkWidget *cancel = gtk_button_new_with_label("Annuler");
++    g_signal_connect(cancel, "clicked", G_CALLBACK(on_cancel), d);
++    GtkWidget *submit = gtk_button_new_with_label("Soumettre");
++    gtk_widget_add_css_class(submit, "suggested-action");
++    g_signal_connect(submit, "clicked", G_CALLBACK(on_submit), d);
++    /* Entrée dans un champ texte = Soumettre. */
++    g_signal_connect(owner, "activate", G_CALLBACK(on_submit), d);
++    g_signal_connect(title, "activate", G_CALLBACK(on_submit), d);
++
++    GtkWidget *buttons = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
++    gtk_widget_set_halign(buttons, GTK_ALIGN_END);
++    gtk_box_append(GTK_BOX(buttons), cancel);
++    gtk_box_append(GTK_BOX(buttons), submit);
++
++    GtkWidget *content = gtk_box_new(GTK_ORIENTATION_VERTICAL, 12);
++    gtk_widget_set_margin_start(content, 16);
++    gtk_widget_set_margin_end(content, 16);
++    gtk_widget_set_margin_top(content, 16);
++    gtk_widget_set_margin_bottom(content, 16);
++    gtk_box_append(GTK_BOX(content), grid);
++    gtk_box_append(GTK_BOX(content), error);
++    gtk_box_append(GTK_BOX(content), buttons);
++
++    gtk_window_set_child(d->window, content);
++    gtk_window_set_default_widget(d->window, submit);
++    gtk_window_present(d->window);
+ }

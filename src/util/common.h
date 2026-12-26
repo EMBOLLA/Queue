@@ -49,6 +49,7 @@ typedef enum pq_status {
     PQ_ERR_NOT_FOUND,       /**< Élément (job, imprimante...) introuvable. */
     PQ_ERR_INVALID_STATE,   /**< Opération impossible dans l'état courant. */
     PQ_ERR_QUOTA_EXCEEDED,  /**< Quota de jobs par utilisateur atteint. */
+    PQ_ERR_LIMIT_REACHED,   /**< Capacité maximale atteinte (ex. PQ_MAX_PRINTERS). */
     PQ_ERR_THREAD,          /**< Échec d'une primitive pthread (create, init...). */
     PQ_ERR_IO,              /**< Erreur d'entrée/sortie (fichier de log...). */
     PQ_ERR_NOT_IMPLEMENTED, /**< Stub pas encore implémenté. */

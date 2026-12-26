@@ -100,6 +100,26 @@ Les logs, qui sont un flux plutôt qu'un état, passent par un **ring buffer bor
 (`log_ring`) que le même timer vide. Quand le ring est plein, les lignes les plus anciennes
 sont écrasées : un worker n'est jamais ralenti par l'interface.
 
+### L'illustration « Atelier »
+
+La vue animée ne commande rien : elle compare chaque snapshot à ce qu'elle affichait, en
+déduit les déplacements, puis les anime. Si une image est sautée, la suivante se recale
+sur l'état réel.
+
+```mermaid
+flowchart LR
+    SN["snapshot<br/>toutes les 100 ms"] --> SC["scene/scene.c<br/>positions, trajets, phrases<br/>sans GTK, testé seul"]
+    SC --> SV["gui/scene_view.c<br/>dessin Cairo"]
+    SV -- "clic sur une imprimante" --> PA["server_pause_printer<br/>server_resume_printer"]
+    SV -- "clic sur +" --> AD["server_add_printer"]
+```
+
+- **Modèle et dessin séparés** : `tests/test_scene.c` vérifie les trajets et la mise en
+  page (1 à 16 imprimantes, 4 tailles de fenêtre) sans ouvrir de fenêtre.
+- **Cadence** : environ 30 images par seconde pendant un déplacement, 10 quand seules les
+  pages avancent, aucune au repos ou quand l'onglet est caché.
+- Le réglage système « réduire les animations » est respecté.
+
 ## 5. Gestion des erreurs
 
 - Toute opération faillible renvoie un `pq_status_t`. `PQ_OK` vaut 0.
